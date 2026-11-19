@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Antigravity Pocket</string>
+    <string name="title_activity_main">Antigravity Pocket</string>
+    <string name="package_name">dev.antigravity.pocket</string>
+    <string name="custom_url_scheme">dev.antigravity.pocket</string>
+    <string name="widget_description">Quick access to Antigravity Pocket Chats, Screen Peek, Apps &amp; Clipboard, and Host Controls</string>
+</resources>

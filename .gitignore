@@ -1,0 +1,26 @@
+# Runtime secrets, pairing credentials, sessions & personal config
+server/data/
+.env
+*.env
+.pocket-uploads/
+
+# Dependencies
+node_modules/
+server/node_modules/
+mobile/node_modules/
+
+# Build artifacts & caches
+mobile/dist/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/local.properties
+mobile/android/capacitor-cordova-android-plugins/build/
+*.log
+npm-debug.log*
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

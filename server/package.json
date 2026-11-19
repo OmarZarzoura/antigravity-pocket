@@ -1,0 +1,17 @@
+{
+  "name": "antigravity-pocket-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Antigravity Pocket local bridge server, WebSocket streamer, Cloudflare tunnel manager, and localhost admin UI.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  }
+}

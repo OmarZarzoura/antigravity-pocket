@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Antigravity Pocket — Host Console</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo-dot" aria-hidden="true"></div>
+          <div>
+            <h1>Antigravity Pocket Host</h1>
+            <p class="subtitle">Local-only control plane (127.0.0.1 — never tunneled)</p>
+          </div>
+        </div>
+        <div class="pills" id="status-pills">
+          <span class="pill" id="pill-stream">Live Sync: ...</span>
+          <span class="pill" id="pill-tunnel">Tunnel: ...</span>
+          <span class="pill" id="pill-agy">agy: ...</span>
+          <span class="pill" id="pill-sentry">SENTRY: ...</span>
+        </div>
+      </header>
+
+      <main class="grid">
+        <section class="card chat-card">
+          <div class="card-head">
+            <div class="chat-title-group">
+              <h2>Live Chat Mirror</h2>
+              <span class="badge" id="chat-sync-badge">Synced with phone</span>
+            </div>
+            <div class="chat-head-actions">
+              <button type="button" class="btn secondary" id="btn-toggle-new-session">+ New Session</button>
+            </div>
+          </div>
+
+          <form class="new-session-bar hidden" id="new-session-form">
+            <select id="new-session-workspace" aria-label="Workspace"></select>
+            <input
+              type="text"
+              id="new-session-title"
+              placeholder="Optional session title"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn primary">Create</button>
+            <button type="button" class="btn secondary" id="btn-cancel-new-session">Cancel</button>
+          </form>
+
+          <div class="chat-shell">
+            <aside class="chat-sidebar">
+              <div class="chat-sidebar-head">
+                <span>Sessions</span>
+                <span class="badge" id="sidebar-session-count">0</span>
+              </div>
+              <ul class="session-list" id="session-list"></ul>
+            </aside>
+
+            <div class="chat-main">
+              <div class="chat-session-bar" id="chat-session-bar">
+                <div class="chat-session-meta">
+                  <strong id="active-session-title">Select a session</strong>
+                  <code id="active-session-workspace">Pick a phone or laptop session on the left to mirror it live.</code>
+                </div>
+                <div class="chat-session-actions">
+                  <span class="status-tag" id="active-session-status">idle</span>
+                  <button type="button" class="btn secondary compact-btn hidden" id="btn-copy-cli">
+                    Copy agy cmd
+                  </button>
+                  <button type="button" class="btn danger compact-btn hidden" id="btn-delete-session">
+                    Delete
+                  </button>
+                </div>
+              </div>
+
+              <div class="chat-feed" id="chat-feed" aria-live="polite">
+                <div class="chat-empty">No session selected yet.</div>
+              </div>
+
+              <form class="chat-composer" id="chat-composer">
+                <div class="composer-toolbar">
+                  <label class="inline-field">
+                    <span>Model</span>
+                    <select id="chat-model-select"></select>
+                  </label>
+                  <label class="inline-check">
+                    <input type="checkbox" id="chat-auto-approve" />
+                    <span>Auto-approve tools</span>
+                  </label>
+                  <div class="composer-spacer"></div>
+                  <button type="button" class="btn danger compact-btn hidden" id="btn-stop-run">
+                    Stop Run
+                  </button>
+                </div>
+                <div class="composer-row">
+                  <textarea
+                    id="chat-input"
+                    rows="2"
+                    placeholder="Reply to this chat from your laptop... (Enter to send, Shift+Enter for newline)"
+                    disabled
+                  ></textarea>
+                  <button type="submit" class="btn primary" id="btn-send-prompt" disabled>
+                    Send
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <section class="card pairing-card">
+          <div class="card-head">
+            <h2>Pair Mobile Device</h2>
+            <span class="badge">Token v<span id="token-version">1</span></span>
+          </div>
+          <p class="hint">
+            Scan the QR code in the Antigravity Pocket Android app, then enter the 6-digit PIN.
+            The PIN is never embedded in the QR payload.
+          </p>
+
+          <div class="pairing-layout">
+            <div class="qr-frame" id="qr-container" aria-label="Pairing QR Code"></div>
+            <div class="pairing-details">
+              <div class="field-block">
+                <label>6-Digit Login PIN</label>
+                <div class="pin-row">
+                  <code class="pin-display" id="pin-display">------</code>
+                  <button type="button" class="btn secondary" id="btn-copy-pin">Copy PIN</button>
+                  <button type="button" class="btn secondary" id="btn-rotate-pin">Rotate PIN</button>
+                </div>
+              </div>
+
+              <div class="field-block">
+                <label>Pairing Link (agp://)</label>
+                <div class="copy-row">
+                  <input type="text" id="pairing-link" readonly />
+                  <button type="button" class="btn secondary" id="btn-copy-link">Copy</button>
+                </div>
+              </div>
+
+              <div class="field-block">
+                <label>Pairing Secret</label>
+                <div class="copy-row">
+                  <input type="text" id="pairing-secret" readonly />
+                  <button type="button" class="btn danger" id="btn-rotate-secret">
+                    Rotate Secret (Revoke All Phones)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Cloudflare Tunnel</h2>
+            <button type="button" class="btn secondary" id="btn-restart-tunnel">
+              Restart Tunnel
+            </button>
+          </div>
+          <div class="kv-list">
+            <div class="kv">
+              <span>Status</span>
+              <strong id="tunnel-status">...</strong>
+            </div>
+            <div class="kv">
+              <span>Mode</span>
+              <span class="badge" id="tunnel-mode-badge">Quick</span>
+            </div>
+            <div class="kv">
+              <span>Public URL</span>
+              <div class="copy-row compact">
+                <input type="text" id="tunnel-url" readonly placeholder="Not connected" />
+                <button type="button" class="btn secondary" id="btn-copy-tunnel">Copy</button>
+              </div>
+            </div>
+            <div class="kv">
+              <span>Local Bridge</span>
+              <code id="bridge-port-label">http://127.0.0.1:4789</code>
+            </div>
+          </div>
+
+          <form class="tunnel-config-form" id="tunnel-config-form">
+            <div class="tunnel-config-head">
+              <strong>Permanent Named Tunnel</strong>
+              <div class="mode-toggle" role="radiogroup" aria-label="Tunnel Mode">
+                <label class="mode-option">
+                  <input type="radio" name="tunnel-mode" id="tunnel-mode-quick" value="quick" checked />
+                  <span>Quick</span>
+                </label>
+                <label class="mode-option">
+                  <input type="radio" name="tunnel-mode" id="tunnel-mode-named" value="named" />
+                  <span>Named</span>
+                </label>
+              </div>
+            </div>
+            <div class="tunnel-named-fields hidden" id="tunnel-named-fields">
+              <div class="field-block">
+                <label for="tunnel-token-input">Tunnel Token</label>
+                <input
+                  type="password"
+                  id="tunnel-token-input"
+                  placeholder="CLOUDFLARED_TUNNEL_TOKEN"
+                  autocomplete="off"
+                />
+              </div>
+              <div class="field-block">
+                <label for="tunnel-public-url-input">Public HTTPS URL</label>
+                <input
+                  type="text"
+                  id="tunnel-public-url-input"
+                  placeholder="https://pocket.yourdomain.com"
+                  autocomplete="off"
+                />
+              </div>
+            </div>
+            <div class="tunnel-config-actions">
+              <button type="submit" class="btn primary" id="btn-save-tunnel-config">
+                Save &amp; Apply
+              </button>
+              <span class="feedback" id="tunnel-config-feedback"></span>
+            </div>
+          </form>
+
+          <pre class="logs" id="tunnel-logs">Waiting for tunnel output...</pre>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Workspace Roots Allowlist</h2>
+          </div>
+          <p class="hint">
+            Mobile clients may only list workspaces and open sessions inside these verified directories.
+          </p>
+          <ul class="root-list" id="roots-list"></ul>
+          <form class="add-root-form" id="add-root-form">
+            <input
+              type="text"
+              id="new-root-input"
+              placeholder="C:\Users\you\Projects"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn primary">Add Root</button>
+          </form>
+          <p class="feedback" id="roots-feedback"></p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Runtime &amp; SENTRY Telemetry</h2>
+            <button type="button" class="btn secondary" id="btn-refresh">Refresh</button>
+          </div>
+          <div class="kv-list">
+            <div class="kv">
+              <span>agy CLI Path</span>
+              <code id="agy-path">Checking...</code>
+            </div>
+            <div class="kv">
+              <span>Mode</span>
+              <strong id="agy-mode">Live</strong>
+            </div>
+            <div class="kv">
+              <span>SENTRY Cost (Latest)</span>
+              <strong id="sentry-cost">$0.0000</strong>
+            </div>
+            <div class="kv">
+              <span>SENTRY Context</span>
+              <strong id="sentry-ctx">-</strong>
+            </div>
+            <div class="kv">
+              <span>Active Agents</span>
+              <strong id="sentry-agents">0</strong>
+            </div>
+            <div class="kv">
+              <span>Pocket Sessions</span>
+              <strong id="session-count">0</strong>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js"></script>
+  </body>
+</html>
