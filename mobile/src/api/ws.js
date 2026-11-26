@@ -15,6 +15,8 @@ export function buildWsUrl(serverUrl) {
   return `wss://${clean}/ws`;
 }
 
+const PONG_TIMEOUT_MS = 8000;
+
 /**
  * WebSocket client for Antigravity Pocket Bridge (`<ws/wss>/ws`).
  * States: 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'error'
@@ -37,13 +39,28 @@ export function createWsClient({
   let closedIntentionally = false;
   let reconnectTimer = null;
   let pingTimer = null;
+  let pongTimer = null;
   let attempt = 0;
   let activeSessionId = null;
   let state = 'disconnected';
+  let authErrorFired = false;
+
+  function fireAuthError(payload) {
+    if (authErrorFired) return;
+    authErrorFired = true;
+    onAuthError?.(payload);
+  }
 
   function setState(nextState, detail) {
     state = nextState;
     onStateChange?.(nextState, detail);
+  }
+
+  function clearPongTimer() {
+    if (pongTimer) {
+      clearTimeout(pongTimer);
+      pongTimer = null;
+    }
   }
 
   function clearTimers() {
@@ -55,6 +72,7 @@ export function createWsClient({
       clearInterval(pingTimer);
       pingTimer = null;
     }
+    clearPongTimer();
   }
 
   function sendJson(payload) {
@@ -65,12 +83,42 @@ export function createWsClient({
     return false;
   }
 
+  function handlePongTimeout() {
+    pongTimer = null;
+    if (closedIntentionally) return;
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.onmessage = null;
+        ws.onopen = null;
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+      ws = null;
+    }
+    clearTimers();
+    attempt = 0;
+    setState('disconnected');
+    connect();
+  }
+
+  function sendPingWithWatchdog() {
+    if (state !== 'connected' || !ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const sent = sendJson({ type: 'ping' });
+    if (sent && !pongTimer) {
+      pongTimer = setTimeout(handlePongTimeout, PONG_TIMEOUT_MS);
+    }
+    return sent;
+  }
+
   function startHeartbeat() {
     if (pingTimer) clearInterval(pingTimer);
     pingTimer = setInterval(() => {
-      if (state === 'connected') {
-        sendJson({ type: 'ping' });
-      }
+      sendPingWithWatchdog();
     }, 25000);
   }
 
@@ -92,6 +140,7 @@ export function createWsClient({
     }
 
     closedIntentionally = false;
+    authErrorFired = false;
     clearTimers();
 
     if (ws) {
@@ -122,6 +171,7 @@ export function createWsClient({
     };
 
     ws.onmessage = (msgEvent) => {
+      clearPongTimer();
       let msg;
       try {
         msg = JSON.parse(msgEvent.data);
@@ -145,7 +195,7 @@ export function createWsClient({
           closedIntentionally = true;
           clearTimers();
           setState('error', msg.error || 'Authentication rejected');
-          onAuthError?.(msg);
+          fireAuthError(msg);
           try {
             ws?.close();
           } catch {
@@ -188,7 +238,7 @@ export function createWsClient({
       if (closeEvent?.code === 4001) {
         closedIntentionally = true;
         setState('error', 'Unauthorized WebSocket session');
-        onAuthError?.({ error: 'Unauthorized (4001)' });
+        fireAuthError({ error: 'Unauthorized (4001)' });
         return;
       }
       if (!closedIntentionally) {
@@ -237,7 +287,28 @@ export function createWsClient({
   }
 
   function ping() {
-    return sendJson({ type: 'ping' });
+    return sendPingWithWatchdog();
+  }
+
+  function ensureConnected({ resetBackoff = false } = {}) {
+    if (closedIntentionally) return false;
+    if (
+      !ws ||
+      ws.readyState === WebSocket.CLOSED ||
+      ws.readyState === WebSocket.CLOSING ||
+      state === 'disconnected' ||
+      state === 'error'
+    ) {
+      if (resetBackoff === true) {
+        attempt = 0;
+      }
+      connect();
+      return true;
+    }
+    if (state === 'connected' && ws.readyState === WebSocket.OPEN) {
+      return sendPingWithWatchdog();
+    }
+    return false;
   }
 
   function startTerminal({ termId, workspacePath, elevatedToken }) {
@@ -255,6 +326,7 @@ export function createWsClient({
   return {
     connect,
     disconnect,
+    ensureConnected,
     subscribe,
     unsubscribe,
     ping,

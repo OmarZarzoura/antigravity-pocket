@@ -27,6 +27,8 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
+import { openExternalUrl, nativeDownloadFile, copyToClipboard } from '../utils/native.js';
+import { normalizeServerUrl } from '../api/client.js';
 
 const SUB_TABS = [
   { id: 'git', label: 'Git', Icon: GitBranch },
@@ -85,37 +87,30 @@ function resolveFullUrl(serverUrl, previewUrl, path) {
   const candidate = previewUrl || path || '';
   if (!candidate) return '';
   if (/^https?:\/\//i.test(candidate)) return candidate;
-  const base = String(serverUrl || '').trim().replace(/\/+$/, '');
+  const base = normalizeServerUrl(serverUrl);
   if (!base) return candidate;
   return `${base}${candidate.startsWith('/') ? '' : '/'}${candidate}`;
 }
 
-function saveBlobDownload(blob, filename = 'download') {
-  if (!(blob instanceof Blob)) return;
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename || 'download';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => {
-    try {
-      URL.revokeObjectURL(url);
-    } catch {
-      // Ignore revoke error
-    }
-  }, 15000);
+function toRelativePosixPath(workspacePath, filePath) {
+  const rawFile = String(filePath || '').trim().replace(/\\/g, '/');
+  if (!rawFile) return '';
+  const normWs = String(workspacePath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (normWs && rawFile.toLowerCase().startsWith(`${normWs.toLowerCase()}/`)) {
+    return rawFile.slice(normWs.length + 1).replace(/^\/+/, '');
+  }
+  return rawFile.replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
-function extractAuth(authResult) {
-  if (!authResult) return { pin: '', elevatedToken: '' };
-  if (typeof authResult === 'string') return { pin: authResult, elevatedToken: '' };
-  return {
-    pin: authResult.pin || '',
-    elevatedToken: authResult.elevatedToken || '',
-  };
-}
+const TERM_QUICK_KEYS = [
+  { label: 'Ctrl+C', seq: '\u0003' },
+  { label: 'Tab', seq: '\t' },
+  { label: '↑', seq: '\u001b[A' },
+  { label: '↓', seq: '\u001b[B' },
+  { label: 'cls', seq: 'cls\r' },
+  { label: 'git status', seq: 'git status\r' },
+  { label: 'Enter', seq: '\r' },
+];
 
 function normalizePackageScripts(data) {
   const raw = data?.scripts ?? data;
@@ -148,12 +143,19 @@ export default function CodeTab({
   workspaces = [],
   selectedWorkspace = '',
   onSelectWorkspace,
+  token = '',
   elevatedToken = '',
+  isElevatedValid = false,
+  onClearElevated,
   onRequestPin,
   onEnsureElevated,
   onOpenMenu,
   serverUrl = '',
   terminalLogs = [],
+  wsState = 'disconnected',
+  lastTermExit = null,
+  onClearTerminalLogs,
+  requestedFileOpen = null,
 }) {
   const [subTab, setSubTab] = useState('git');
   const [errorMsg, setErrorMsg] = useState('');
@@ -172,6 +174,11 @@ export default function CodeTab({
   const [fsEntries, setFsEntries] = useState([]);
   const [openFile, setOpenFile] = useState(null); // { path, content, originalContent, saving }
   const [exportBusy, setExportBusy] = useState(''); // '' | 'changed' | 'folder' | 'file'
+  const relPathRef = useRef('');
+  const fsListSeqRef = useRef(0);
+  const skipNextFsAutoLoadRef = useRef(false);
+  const lastFileOpenTsRef = useRef(0);
+  const pendingFileOpenRef = useRef(null);
 
   // Terminal state
   const [cmdInput, setCmdInput] = useState('');
@@ -183,6 +190,8 @@ export default function CodeTab({
   const [packageScripts, setPackageScripts] = useState([]);
   const [scriptsLoading, setScriptsLoading] = useState(false);
   const consoleEndRef = useRef(null);
+  const termIdRef = useRef('');
+  const termInputRef = useRef(null);
 
   // Preview state
   const [portsLoading, setPortsLoading] = useState(false);
@@ -212,12 +221,14 @@ export default function CodeTab({
   }, [api, selectedWorkspace]);
 
   const loadFsList = useCallback(
-    async (targetRelPath = relPath) => {
+    async (targetRelPath = '') => {
       if (!api?.fsList || !selectedWorkspace) return;
+      const seq = ++fsListSeqRef.current;
       setFsLoading(true);
       setErrorMsg('');
       try {
         const data = await api.fsList(selectedWorkspace, targetRelPath);
+        if (seq !== fsListSeqRef.current) return;
         const entries = Array.isArray(data)
           ? data
           : Array.isArray(data?.entries)
@@ -231,15 +242,80 @@ export default function CodeTab({
           if (aDir !== bDir) return aDir ? -1 : 1;
           return String(a?.name || '').localeCompare(String(b?.name || ''));
         });
+        const resolvedRel = typeof data?.relPath === 'string' ? data.relPath : targetRelPath;
         setFsEntries(sorted);
-        setRelPath(typeof data?.relPath === 'string' ? data.relPath : targetRelPath);
+        relPathRef.current = resolvedRel;
+        setRelPath(resolvedRel);
       } catch (err) {
-        setErrorMsg(err?.message || 'Failed to list directory.');
+        if (seq === fsListSeqRef.current) {
+          setErrorMsg(err?.message || 'Failed to list directory.');
+        }
+      } finally {
+        if (seq === fsListSeqRef.current) {
+          setFsLoading(false);
+        }
+      }
+    },
+    [api, selectedWorkspace],
+  );
+
+  const openRelativeFile = useCallback(
+    async (wsPath, relFilePath) => {
+      if (!api?.fsRead || !wsPath || !relFilePath) return;
+      const cleanRel = toRelativePosixPath(wsPath, relFilePath);
+      if (!cleanRel) return;
+      const parts = cleanRel.split('/').filter(Boolean);
+      const fileName = parts[parts.length - 1] || cleanRel;
+      const parentDir = parts.slice(0, -1).join('/');
+      const seq = ++fsListSeqRef.current;
+      skipNextFsAutoLoadRef.current = true;
+      relPathRef.current = parentDir;
+      setRelPath(parentDir);
+      setFsLoading(true);
+      setErrorMsg('');
+      setStatusBanner('');
+      try {
+        if (api?.fsList) {
+          api
+            .fsList(wsPath, parentDir)
+            .then((data) => {
+              if (seq !== fsListSeqRef.current) return;
+              const entries = Array.isArray(data)
+                ? data
+                : Array.isArray(data?.entries)
+                  ? data.entries
+                  : Array.isArray(data?.items)
+                    ? data.items
+                    : [];
+              const sorted = [...entries].sort((a, b) => {
+                const aDir = a?.type === 'dir' || a?.type === 'directory' || Boolean(a?.isDirectory);
+                const bDir = b?.type === 'dir' || b?.type === 'directory' || Boolean(b?.isDirectory);
+                if (aDir !== bDir) return aDir ? -1 : 1;
+                return String(a?.name || '').localeCompare(String(b?.name || ''));
+              });
+              const resolvedRel = typeof data?.relPath === 'string' ? data.relPath : parentDir;
+              relPathRef.current = resolvedRel;
+              setRelPath(resolvedRel);
+              setFsEntries(sorted);
+            })
+            .catch(() => {});
+        }
+        const res = await api.fsRead(wsPath, cleanRel);
+        const content = typeof res === 'string' ? res : res?.content ?? '';
+        setOpenFile({
+          path: cleanRel,
+          name: fileName,
+          content,
+          originalContent: content,
+          saving: false,
+        });
+      } catch (err) {
+        setErrorMsg(err?.message || `Unable to open ${fileName}.`);
       } finally {
         setFsLoading(false);
       }
     },
-    [api, relPath, selectedWorkspace],
+    [api],
   );
 
   const loadPreviewPorts = useCallback(async () => {
@@ -277,28 +353,83 @@ export default function CodeTab({
     }
   }, [api, selectedWorkspace]);
 
+  // Deep-jump to a specific file requested from chat tool call
+  useEffect(() => {
+    if (!requestedFileOpen?.ts || requestedFileOpen.ts === lastFileOpenTsRef.current) return;
+    if (!requestedFileOpen.filePath) return;
+    lastFileOpenTsRef.current = requestedFileOpen.ts;
+
+    const normReqWs = String(requestedFileOpen.workspacePath || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/\/+$/, '');
+    const matchedWs = workspaceOptions.find((w) => {
+      const normW = w.path.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+      return normReqWs && normW.toLowerCase() === normReqWs.toLowerCase();
+    });
+    const targetWs = matchedWs?.path || requestedFileOpen.workspacePath || selectedWorkspace;
+    if (!targetWs) return;
+    const relFilePath = toRelativePosixPath(targetWs, requestedFileOpen.filePath);
+
+    setSubTab('files');
+    const normSelected = String(selectedWorkspace || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/\/+$/, '');
+    const normTarget = targetWs.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (normTarget.toLowerCase() !== normSelected.toLowerCase() && onSelectWorkspace) {
+      pendingFileOpenRef.current = { workspacePath: targetWs, relFilePath };
+      onSelectWorkspace(targetWs);
+    } else {
+      pendingFileOpenRef.current = null;
+      openRelativeFile(targetWs, relFilePath);
+    }
+  }, [requestedFileOpen, workspaceOptions, selectedWorkspace, onSelectWorkspace, openRelativeFile]);
+
   // Reset workspace-scoped views when selectedWorkspace changes
   useEffect(() => {
     setActiveDiff(null);
-    setOpenFile(null);
-    setRelPath('');
     setPackageScripts([]);
     setStatusBanner('');
     setErrorMsg('');
-  }, [selectedWorkspace]);
+    const pending = pendingFileOpenRef.current;
+    if (
+      pending &&
+      pending.workspacePath.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() ===
+        String(selectedWorkspace || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    ) {
+      pendingFileOpenRef.current = null;
+      openRelativeFile(selectedWorkspace, pending.relFilePath);
+      return;
+    }
+    setOpenFile(null);
+    relPathRef.current = '';
+    setRelPath('');
+  }, [selectedWorkspace, openRelativeFile]);
 
   // Auto-load current sub-tab data
   useEffect(() => {
     if (subTab === 'git') {
       loadGitStatus();
     } else if (subTab === 'files') {
-      loadFsList(relPath);
+      if (skipNextFsAutoLoadRef.current) {
+        skipNextFsAutoLoadRef.current = false;
+      } else if (!pendingFileOpenRef.current) {
+        loadFsList(relPathRef.current);
+      }
     } else if (subTab === 'terminal') {
       loadPackageScripts();
     } else if (subTab === 'preview') {
       loadPreviewPorts();
     }
-  }, [subTab, selectedWorkspace, loadGitStatus, loadFsList, loadPackageScripts, loadPreviewPorts, relPath]);
+  }, [subTab, selectedWorkspace, loadGitStatus, loadFsList, loadPackageScripts, loadPreviewPorts]);
+
+  // Monitor live shell exit from WebSocket
+  useEffect(() => {
+    if (lastTermExit?.termId && lastTermExit.termId === termIdRef.current) {
+      setLiveTermActive(false);
+    }
+  }, [lastTermExit]);
 
   // Auto-scroll terminal output
   useEffect(() => {
@@ -366,19 +497,27 @@ export default function CodeTab({
     if (!api?.gitPush || !selectedWorkspace || gitBusy) return;
     setErrorMsg('');
     setStatusBanner('');
-    const auth = await onRequestPin?.({
-      title: 'Confirm Git Push',
-      description: `Push commits on "${gitData?.branch || 'current branch'}" to remote?`,
-      danger: false,
-    });
-    const { pin, elevatedToken: authToken } = extractAuth(auth);
-    if (!pin && !authToken) return;
+    let pinRes = null;
+    try {
+      pinRes = await onRequestPin?.({
+        title: 'Confirm Git Push',
+        description: `Push commits on "${gitData?.branch || 'current branch'}" to remote?`,
+        danger: false,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN confirmation canceled.');
+      return;
+    }
+    const pin = typeof pinRes === 'string' ? pinRes : pinRes?.pin || '';
+    const authElev = typeof pinRes === 'object' && pinRes?.elevatedToken ? pinRes.elevatedToken : '';
+    if (!pin && !authElev) return;
     setGitBusy(true);
     try {
-      await api.gitPush(selectedWorkspace, { pin, elevatedToken: authToken || elevatedToken });
+      await api.gitPush(selectedWorkspace, { pin, elevatedToken: authElev || undefined });
       setStatusBanner('Pushed to remote successfully.');
       await loadGitStatus();
     } catch (err) {
+      if (err?.status === 403) onClearElevated?.();
       setErrorMsg(err?.message || 'Git push failed.');
     } finally {
       setGitBusy(false);
@@ -389,25 +528,32 @@ export default function CodeTab({
     if (!api?.gitDiscard || !selectedWorkspace || gitBusy) return;
     setErrorMsg('');
     setStatusBanner('');
-    const auth = await onRequestPin?.({
-      title: 'Discard File Changes',
-      description: `Permanently discard uncommitted changes in "${file}"?`,
-      danger: true,
-    });
-    const { pin, elevatedToken: authToken } = extractAuth(auth);
-    if (!pin && !authToken) return;
+    let pinRes = null;
+    try {
+      pinRes = await onRequestPin?.({
+        title: 'Discard File Changes',
+        description: `Permanently discard uncommitted changes in "${file}"?`,
+        danger: true,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN confirmation canceled.');
+      return;
+    }
+    const pin = typeof pinRes === 'string' ? pinRes : pinRes?.pin || '';
+    const authElev = typeof pinRes === 'object' && pinRes?.elevatedToken ? pinRes.elevatedToken : '';
+    if (!pin && !authElev) return;
     setGitBusy(true);
     try {
       await api.gitDiscard(selectedWorkspace, {
         file,
-        files: [file],
         pin,
-        elevatedToken: authToken || elevatedToken,
+        elevatedToken: authElev || undefined,
       });
       if (activeDiff?.file === file) setActiveDiff(null);
       setStatusBanner(`Discarded changes in ${file}.`);
       await loadGitStatus();
     } catch (err) {
+      if (err?.status === 403) onClearElevated?.();
       setErrorMsg(err?.message || `Failed to discard ${file}.`);
     } finally {
       setGitBusy(false);
@@ -420,13 +566,23 @@ export default function CodeTab({
     setErrorMsg('');
     setStatusBanner('');
     try {
-      const { blob, filename } = await api.exportWorkspaceZip({
-        workspacePath: selectedWorkspace,
-        mode,
-        subPath,
+      const baseUrl = normalizeServerUrl(serverUrl);
+      const url = `${baseUrl}/api/fs/export-zip?workspacePath=${encodeURIComponent(selectedWorkspace)}&mode=${encodeURIComponent(mode)}&subPath=${encodeURIComponent(subPath)}`;
+      const defaultName = `workspace-${mode || 'export'}.zip`;
+      const res = await nativeDownloadFile({
+        url,
+        token,
+        filename: defaultName,
+        mimeType: 'application/zip',
+        share: true,
+        fallbackBlobFn: () =>
+          api.exportWorkspaceZip({
+            workspacePath: selectedWorkspace,
+            mode,
+            subPath,
+          }),
       });
-      saveBlobDownload(blob, filename || `workspace-${mode}.zip`);
-      setStatusBanner(`Downloaded ${filename || `workspace-${mode}.zip`}`);
+      setStatusBanner(`Downloaded ${res?.filename || defaultName}`);
     } catch (err) {
       setErrorMsg(err?.message || `Failed to export ${mode} ZIP.`);
     } finally {
@@ -485,6 +641,7 @@ export default function CodeTab({
       );
       setStatusBanner(`Saved ${openFile.path}`);
     } catch (err) {
+      if (err?.status === 403) onClearElevated?.();
       setOpenFile((prev) => (prev ? { ...prev, saving: false } : prev));
       setErrorMsg(err?.message || `Failed to save ${openFile.path}.`);
     }
@@ -496,12 +653,22 @@ export default function CodeTab({
     setErrorMsg('');
     setStatusBanner('');
     try {
-      const { blob, filename } = await api.downloadWorkspaceFile({
-        workspacePath: selectedWorkspace,
-        filePath: openFile.path,
+      const baseUrl = normalizeServerUrl(serverUrl);
+      const url = `${baseUrl}/api/fs/download?workspacePath=${encodeURIComponent(selectedWorkspace)}&filePath=${encodeURIComponent(openFile.path)}`;
+      const defaultName = openFile.name || 'download';
+      const res = await nativeDownloadFile({
+        url,
+        token,
+        filename: defaultName,
+        mimeType: 'application/octet-stream',
+        share: true,
+        fallbackBlobFn: () =>
+          api.downloadWorkspaceFile({
+            workspacePath: selectedWorkspace,
+            filePath: openFile.path,
+          }),
       });
-      saveBlobDownload(blob, filename || openFile.name || 'download');
-      setStatusBanner(`Downloaded ${filename || openFile.name}`);
+      setStatusBanner(`Downloaded ${res?.filename || defaultName}`);
     } catch (err) {
       setErrorMsg(err?.message || `Failed to download ${openFile.path}.`);
     } finally {
@@ -511,26 +678,41 @@ export default function CodeTab({
 
   // Terminal handlers
   function appendConsole(text, tone = 'stdout') {
+    const now = Date.now();
     setConsoleLines((prev) => [
       ...prev.slice(-250),
-      { id: `${Date.now()}-${Math.random()}`, text, tone },
+      { id: `${now}-${Math.random()}`, text, tone, ts: now },
     ]);
+  }
+
+  async function ensureActiveElevated(opts) {
+    if (isElevatedValid && elevatedToken) return elevatedToken;
+    try {
+      return (await onEnsureElevated?.(opts)) || '';
+    } catch (err) {
+      if (err?.status === 403) onClearElevated?.();
+      setErrorMsg(err?.message || 'PIN verification canceled or failed.');
+      return '';
+    }
   }
 
   async function handleUnlockTerminal() {
     setErrorMsg('');
-    await onEnsureElevated?.();
+    await ensureActiveElevated();
   }
 
-  function handleStartLiveShell() {
+  async function handleStartLiveShell() {
     if (!wsClient?.startTerminal || !selectedWorkspace) return;
+    const activeElevToken = await ensureActiveElevated();
+    if (!activeElevToken) return;
     const termId = `term-${Date.now()}`;
     const ok = wsClient.startTerminal({
       termId,
       workspacePath: selectedWorkspace,
-      elevatedToken,
+      elevatedToken: activeElevToken,
     });
     if (ok !== false) {
+      termIdRef.current = termId;
       setLiveTermId(termId);
       setLiveTermActive(true);
       appendConsole(`[live shell started in ${selectedWorkspace}]`, 'meta');
@@ -540,28 +722,43 @@ export default function CodeTab({
   }
 
   function handleKillLiveShell() {
-    if (wsClient?.killTerminal && liveTermId) {
-      wsClient.killTerminal(liveTermId);
+    const activeId = termIdRef.current || liveTermId;
+    if (wsClient?.killTerminal && activeId) {
+      wsClient.killTerminal(activeId);
     }
     setLiveTermActive(false);
-    setLiveTermId('');
     appendConsole('[live shell stopped]', 'meta');
   }
 
   function handleSendCtrlC() {
-    if (liveTermActive && wsClient?.sendTerminalInput && wsClient?.getState?.() === 'connected') {
-      wsClient.sendTerminalInput(liveTermId || undefined, '\x03');
+    const isWsOpen = wsState === 'connected' || wsClient?.getState?.() === 'connected';
+    if (liveTermActive && wsClient?.sendTerminalInput && isWsOpen) {
+      wsClient.sendTerminalInput(termIdRef.current || liveTermId || undefined, '\u0003');
       appendConsole('^C', 'system');
     } else {
       setErrorMsg('Start Live Shell to send Ctrl+C interrupt.');
+      termInputRef.current?.focus();
     }
   }
 
+  function handleSendQuickKey(seq, label) {
+    const isWsOpen = wsState === 'connected' || wsClient?.getState?.() === 'connected';
+    if (liveTermActive && wsClient?.sendTerminalInput && isWsOpen) {
+      wsClient.sendTerminalInput(termIdRef.current || liveTermId || undefined, seq);
+      if (label === 'Ctrl+C') appendConsole('^C', 'system');
+      return;
+    }
+    setErrorMsg('Start Live Shell to send quick terminal keys.');
+    termInputRef.current?.focus();
+  }
+
   function handleRestartLiveShell() {
-    if (wsClient?.killTerminal && liveTermId) {
-      wsClient.killTerminal(liveTermId);
+    const activeId = termIdRef.current || liveTermId;
+    if (wsClient?.killTerminal && activeId) {
+      wsClient.killTerminal(activeId);
     }
     setLiveTermActive(false);
+    termIdRef.current = '';
     setLiveTermId('');
     appendConsole('[restarting live shell...]', 'system');
     setTimeout(() => {
@@ -571,33 +768,37 @@ export default function CodeTab({
 
   async function handleRunPackageScript(scriptName) {
     if (!scriptName || termBusy) return;
-    if (!elevatedToken) {
-      const token = await onEnsureElevated?.();
-      if (!token) return;
-    }
+    const activeElevToken = await ensureActiveElevated();
+    if (!activeElevToken) return;
     const command = `npm.cmd run ${scriptName}`;
-    if (liveTermActive && wsClient?.sendTerminalInput && wsClient?.getState?.() === 'connected') {
+    const isWsOpen = wsState === 'connected' || wsClient?.getState?.() === 'connected';
+    if (liveTermActive && wsClient?.sendTerminalInput && isWsOpen) {
       appendConsole(`$ ${command}`, 'cmd');
-      const sent = wsClient.sendTerminalInput(liveTermId || undefined, `${command}\r`);
+      const sent = wsClient.sendTerminalInput(
+        termIdRef.current || liveTermId || undefined,
+        `${command}\r`,
+      );
       if (sent !== false) return;
     }
-    await runTerminalCommand(command);
+    await runTerminalCommand(command, activeElevToken);
   }
 
-  async function runTerminalCommand(rawCmd) {
+  async function runTerminalCommand(rawCmd, providedElevToken = '') {
     const command = String(rawCmd ?? cmdInput).trim();
     if (!command || termBusy) return;
-    if (!elevatedToken) {
-      const token = await onEnsureElevated?.();
-      if (!token) return;
-    }
+    const activeElevToken = providedElevToken || (await ensureActiveElevated());
+    if (!activeElevToken) return;
 
     setErrorMsg('');
     setCmdInput('');
     appendConsole(`$ ${command}`, 'cmd');
 
-    if (liveTermActive && wsClient?.sendTerminalInput && wsClient?.getState?.() === 'connected') {
-      const sent = wsClient.sendTerminalInput(liveTermId || undefined, `${command}\n`);
+    const isWsOpen = wsState === 'connected' || wsClient?.getState?.() === 'connected';
+    if (liveTermActive && wsClient?.sendTerminalInput && isWsOpen) {
+      const sent = wsClient.sendTerminalInput(
+        termIdRef.current || liveTermId || undefined,
+        `${command}\n`,
+      );
       if (sent !== false) return;
     }
 
@@ -611,7 +812,7 @@ export default function CodeTab({
       const res = await api.terminalExec({
         workspacePath: selectedWorkspace,
         command,
-        elevatedToken,
+        elevatedToken: activeElevToken,
       });
       if (res?.stdout) appendConsole(res.stdout, 'stdout');
       if (res?.stderr) appendConsole(res.stderr, 'stderr');
@@ -622,28 +823,58 @@ export default function CodeTab({
         appendConsole(res.output, 'stdout');
       }
     } catch (err) {
+      if (err?.status === 403) onClearElevated?.();
       appendConsole(err?.message || 'Command failed.', 'stderr');
     } finally {
       setTermBusy(false);
     }
   }
 
+  const mergedTerminalEntries = useMemo(() => {
+    const currentTermId = termIdRef.current || liveTermId;
+    const localEntries = consoleLines.map((l, idx) => ({
+      id: l.id || `local-${idx}`,
+      text: l.text || '',
+      tone: l.tone || 'stdout',
+      ts: l.ts || 0,
+      order: idx,
+    }));
+    const wsEntries = Array.isArray(terminalLogs)
+      ? terminalLogs
+          .filter((entry) => !entry?.termId || entry.termId === currentTermId)
+          .map((entry, idx) => ({
+            id: entry?.id || `ws-${idx}`,
+            text: typeof entry === 'string' ? entry : entry?.text || entry?.data || '',
+            tone:
+              entry?.stream === 'stderr'
+                ? 'stderr'
+                : entry?.stream === 'system'
+                  ? 'system'
+                  : 'stdout',
+            ts: entry?.ts || 0,
+            order: 10000 + idx,
+          }))
+      : [];
+    return [...localEntries, ...wsEntries].sort((a, b) => {
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return a.order - b.order;
+    });
+  }, [consoleLines, terminalLogs, liveTermId]);
+
   async function handleCopyConsole() {
-    const mergedLogs = [
-      ...consoleLines.map((l) => l.text),
-      ...(Array.isArray(terminalLogs)
-        ? terminalLogs.map((l) => (typeof l === 'string' ? l : l?.text || l?.data || ''))
-        : []),
-    ]
-      .filter(Boolean)
-      .join('\n');
-    try {
-      await navigator.clipboard?.writeText(mergedLogs);
+    const mergedText = mergedTerminalEntries.map((l) => l.text).filter(Boolean).join('\n');
+    const ok = await copyToClipboard(mergedText);
+    if (ok) {
       setCopiedTerm(true);
       setTimeout(() => setCopiedTerm(false), 1500);
-    } catch {
-      // Ignore clipboard failure
+    } else {
+      setErrorMsg('Failed to copy terminal output.');
     }
+  }
+
+  function handleClearConsole() {
+    setConsoleLines([]);
+    onClearTerminalLogs?.();
   }
 
   // Preview handlers
@@ -1183,7 +1414,7 @@ export default function CodeTab({
                   Pocket Terminal
                 </span>
                 <div className="mc-row-actions">
-                  {elevatedToken ? (
+                  {isElevatedValid ? (
                     <span className="sentry-status-chip chip-active">
                       <Unlock size={11} /> Unlocked
                     </span>
@@ -1195,7 +1426,7 @@ export default function CodeTab({
                 </div>
               </div>
 
-              {!elevatedToken ? (
+              {!isElevatedValid ? (
                 <div className="mc-lock-box">
                   <p className="text-muted">
                     Terminal execution requires an elevated PIN session.
@@ -1211,6 +1442,15 @@ export default function CodeTab({
                 </div>
               ) : (
                 <>
+                  {wsState !== 'connected' && (
+                    <div className="banner banner-warn">
+                      <AlertTriangle size={14} />
+                      <span>
+                        WebSocket {wsState} — live shell unavailable; commands run via HTTP.
+                      </span>
+                    </div>
+                  )}
+
                   <div className="mc-term-toolbar">
                     {wsClient?.startTerminal && (
                       <>
@@ -1251,7 +1491,7 @@ export default function CodeTab({
                     <button
                       type="button"
                       className="btn btn-secondary btn-xs"
-                      onClick={() => setConsoleLines([])}
+                      onClick={handleClearConsole}
                     >
                       <Trash2 size={12} />
                       <span>Clear</span>
@@ -1294,26 +1534,35 @@ export default function CodeTab({
                   </div>
 
                   <div className="mc-console-box" role="log" aria-live="polite">
-                    {consoleLines.length === 0 && (!terminalLogs || terminalLogs.length === 0) ? (
+                    {mergedTerminalEntries.length === 0 ? (
                       <div className="text-muted">
                         Ready in {selectedWorkspace || 'default workspace'}. Run a command below.
                       </div>
                     ) : (
-                      <>
-                        {consoleLines.map((line) => (
-                          <div key={line.id} className={`mc-console-line is-${line.tone}`}>
-                            {line.text}
-                          </div>
-                        ))}
-                        {Array.isArray(terminalLogs) &&
-                          terminalLogs.map((entry, idx) => (
-                            <div key={`ws-term-${idx}`} className="mc-console-line is-stdout">
-                              {typeof entry === 'string' ? entry : entry?.text || entry?.data || ''}
-                            </div>
-                          ))}
-                      </>
+                      mergedTerminalEntries.map((line) => (
+                        <div key={line.id} className={`mc-console-line is-${line.tone}`}>
+                          {line.text}
+                        </div>
+                      ))
                     )}
                     <div ref={consoleEndRef} />
+                  </div>
+
+                  <div
+                    className="mc-term-keys mc-quick-chips"
+                    role="toolbar"
+                    aria-label="Live terminal quick keys"
+                  >
+                    {TERM_QUICK_KEYS.map((item) => (
+                      <button
+                        key={item.label}
+                        type="button"
+                        className="filter-pill"
+                        onClick={() => handleSendQuickKey(item.seq, item.label)}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
                   </div>
 
                   <form
@@ -1324,6 +1573,7 @@ export default function CodeTab({
                     }}
                   >
                     <input
+                      ref={termInputRef}
                       type="text"
                       className="input input-sm mc-mono-input"
                       placeholder="Enter shell command..."
@@ -1372,10 +1622,9 @@ export default function CodeTab({
                 <div className="mc-port-chips">
                   {detectedPorts.map((item, idx) => {
                     const port = typeof item === 'object' ? item.port : item;
-                    const label =
-                      typeof item === 'object' && item.process
-                        ? `:${port} (${item.process})`
-                        : `:${port}`;
+                    const procName =
+                      typeof item === 'object' ? item.name || item.process || '' : '';
+                    const label = procName ? `:${port} (${procName})` : `:${port}`;
                     return (
                       <button
                         key={`port-${port}-${idx}`}
@@ -1433,10 +1682,26 @@ export default function CodeTab({
                     </button>
                     <button
                       type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={async () => {
+                        const ok = await copyToClipboard(previewSession.fullUrl);
+                        if (ok) {
+                          setErrorMsg('');
+                          setStatusBanner('Preview URL copied.');
+                        } else {
+                          setErrorMsg('Failed to copy preview URL.');
+                        }
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>Copy URL</span>
+                    </button>
+                    <button
+                      type="button"
                       className="btn btn-primary btn-xs"
-                      onClick={() =>
-                        window.open(previewSession.fullUrl, '_blank', 'noopener,noreferrer')
-                      }
+                      onClick={() => {
+                        void openExternalUrl(previewSession.fullUrl);
+                      }}
                     >
                       <ExternalLink size={12} />
                       <span>Open in Browser</span>

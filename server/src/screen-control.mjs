@@ -47,6 +47,22 @@ const MOCK_TINY_JPEG = Buffer.from(
   'base64',
 );
 
+// Enable Per-Monitor V2 DPI awareness before loading System.Windows.Forms so screen
+// bounds, CopyFromScreen, and SetCursorPos use true physical pixels on scaled displays.
+const DPI_AWARENESS_PREAMBLE = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class AgpDpiAwareness {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+}
+"@
+$dpiOk = $false
+try { $dpiOk = ([AgpDpiAwareness]::SetProcessDpiAwarenessContext([IntPtr](-4)) -ne [IntPtr]::Zero) } catch {}
+if (-not $dpiOk) { try { [AgpDpiAwareness]::SetProcessDPIAware() | Out-Null } catch {} }
+`;
+
 function createHttpError(status, message) {
   const err = new Error(message);
   err.status = status;
@@ -101,6 +117,7 @@ export function createScreenControl({ mockMode = false } = {}) {
     }
 
     const script = `
+${DPI_AWARENESS_PREAMBLE}
 Add-Type -AssemblyName System.Windows.Forms
 $screens = [System.Windows.Forms.Screen]::AllScreens
 $primary = [System.Windows.Forms.Screen]::PrimaryScreen
@@ -152,6 +169,7 @@ for ($i = 0; $i -lt $screens.Length; $i++) {
     }
 
     const script = `
+${DPI_AWARENESS_PREAMBLE}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -246,6 +264,7 @@ $srcBmp.Dispose()
     let script = '';
 
     const buildMouseBoundsPreamble = (monIdx) => `
+${DPI_AWARENESS_PREAMBLE}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;

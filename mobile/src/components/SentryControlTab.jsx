@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Menu,
   RefreshCw,
@@ -67,6 +67,7 @@ export default function SentryControlTab({
   onLoadRecap,
   onOpenChat,
   onOpenMenu,
+  embedded = false,
 }) {
   const config = controlData?.config || {};
   const semanticCache = controlData?.semanticCache || {};
@@ -101,12 +102,22 @@ export default function SentryControlTab({
   const [reportMarkdown, setReportMarkdown] = useState('');
 
   const [actionError, setActionError] = useState('');
+  const userSelectedConvRef = useRef(false);
+  const lastAutoConvIdRef = useRef('');
 
-  // Keep target conversation synced with activeConversationId
+  // Keep target conversation synced with activeConversationId unless user manually selected one
   useEffect(() => {
+    const activeId = controlData?.activeConversationId || '';
+    if (userSelectedConvRef.current) return;
+    if (activeId && activeId !== lastAutoConvIdRef.current) {
+      lastAutoConvIdRef.current = activeId;
+      setTargetConvId(activeId);
+      return;
+    }
     if (!targetConvId) {
-      if (controlData?.activeConversationId) {
-        setTargetConvId(controlData.activeConversationId);
+      if (activeId) {
+        lastAutoConvIdRef.current = activeId;
+        setTargetConvId(activeId);
       } else if (recentConversations[0]) {
         setTargetConvId(
           recentConversations[0].conversationId || recentConversations[0].id || '',
@@ -293,54 +304,89 @@ export default function SentryControlTab({
   }, [controlData?.activeConversationId, recentConversations]);
 
   return (
-    <div className="tab-screen">
-      <header className="top-bar">
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onOpenMenu}
-          aria-label="Open sessions and workspaces drawer"
-        >
-          <Menu size={20} />
-        </button>
+    <div className={embedded ? 'mc-embedded-sentry' : 'tab-screen'}>
+      {!embedded && (
+        <header className="top-bar">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onOpenMenu}
+            aria-label="Open sessions and workspaces drawer"
+          >
+            <Menu size={20} />
+          </button>
 
-        <div className="top-bar-center">
-          <div className="top-bar-title-row">
-            <Shield size={16} className="text-indigo" />
-            <h1 className="top-bar-title">SENTRY Overwatch</h1>
-            <span
-              className={`sentry-status-chip ${
-                controlData?.available && (config.enabled ?? controlData?.enabled)
-                  ? 'chip-active'
-                  : 'chip-muted'
-              }`}
-            >
-              {!controlData?.available
-                ? 'Offline'
-                : (config.enabled ?? controlData?.enabled)
-                  ? 'Active'
-                  : 'Paused'}
-            </span>
+          <div className="top-bar-center">
+            <div className="top-bar-title-row">
+              <Shield size={16} className="text-indigo" />
+              <h1 className="top-bar-title">SENTRY Overwatch</h1>
+              <span
+                className={`sentry-status-chip ${
+                  controlData?.available && (config.enabled ?? controlData?.enabled)
+                    ? 'chip-active'
+                    : 'chip-muted'
+                }`}
+              >
+                {!controlData?.available
+                  ? 'Offline'
+                  : (config.enabled ?? controlData?.enabled)
+                    ? 'Active'
+                    : 'Paused'}
+              </span>
+            </div>
+            <div className="top-bar-meta">
+              <span className="text-muted meta-sub-text">
+                Live steering, guards, cache &amp; efficiency
+              </span>
+            </div>
           </div>
-          <div className="top-bar-meta">
-            <span className="text-muted meta-sub-text">
-              Live steering, guards, cache &amp; efficiency
-            </span>
-          </div>
-        </div>
 
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onRefresh}
-          disabled={loading}
-          aria-label="Refresh SENTRY control center"
-        >
-          <RefreshCw size={18} className={loading ? 'spin' : ''} />
-        </button>
-      </header>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onRefresh}
+            disabled={loading}
+            aria-label="Refresh SENTRY control center"
+          >
+            <RefreshCw size={18} className={loading ? 'spin' : ''} />
+          </button>
+        </header>
+      )}
 
       <main className="tab-scroll sentry-tab-scroll">
+        {embedded && (
+          <section className="card sentry-section-card">
+            <div className="card-header-row">
+              <span className="card-title">
+                <Shield size={15} className="text-indigo" />
+                <span>SENTRY Overwatch</span>
+                <span
+                  className={`sentry-status-chip ${
+                    controlData?.available && (config.enabled ?? controlData?.enabled)
+                      ? 'chip-active'
+                      : 'chip-muted'
+                  }`}
+                >
+                  {!controlData?.available
+                    ? 'Offline'
+                    : (config.enabled ?? controlData?.enabled)
+                      ? 'Active'
+                      : 'Paused'}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={onRefresh}
+                disabled={loading}
+                aria-label="Refresh SENTRY control center"
+              >
+                <RefreshCw size={13} className={loading ? 'spin' : ''} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </section>
+        )}
         {actionError && (
           <div className="banner banner-error">
             <AlertCircle size={15} />
@@ -387,7 +433,10 @@ export default function SentryControlTab({
               <select
                 className="input input-sm steer-select"
                 value={targetConvId}
-                onChange={(e) => setTargetConvId(e.target.value)}
+                onChange={(e) => {
+                  userSelectedConvRef.current = true;
+                  setTargetConvId(e.target.value);
+                }}
                 aria-label="Target conversation"
               >
                 <option value="">Active conversation</option>

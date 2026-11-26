@@ -25,6 +25,9 @@ export default function PinConfirmModal({
   const [bioError, setBioError] = useState('');
   const inputRef = useRef(null);
   const autoPromptedRef = useRef(false);
+  const bioTapRef = useRef(null);
+  const biometricReadyRef = useRef(biometricReady);
+  biometricReadyRef.current = biometricReady;
 
   const handleBiometricTap = useCallback(async () => {
     if (busy || bioBusy || !biometricReady) return;
@@ -59,6 +62,8 @@ export default function PinConfirmModal({
     }
   }, [busy, bioBusy, biometricReady, onBiometricUnlock, title, description, onConfirm]);
 
+  bioTapRef.current = handleBiometricTap;
+
   useEffect(() => {
     if (!open) {
       setPin('');
@@ -66,18 +71,18 @@ export default function PinConfirmModal({
       setBioBusy(false);
       setBioError('');
       autoPromptedRef.current = false;
-      return;
+      return undefined;
     }
     const timer = setTimeout(() => {
-      if (biometricReady && !autoPromptedRef.current) {
+      if (biometricReadyRef.current && !autoPromptedRef.current) {
         autoPromptedRef.current = true;
-        handleBiometricTap();
+        bioTapRef.current?.();
       } else {
         inputRef.current?.focus();
       }
     }, 50);
     return () => clearTimeout(timer);
-  }, [open, biometricReady, handleBiometricTap]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -108,27 +113,27 @@ export default function PinConfirmModal({
 
   return (
     <div
-      className="sheet-backdrop mc-modal-backdrop"
+      className="mc-modal-backdrop"
       role="presentation"
       onClick={() => {
         if (!isWorking) onCancel?.();
       }}
     >
       <div
-        className="sheet-panel mc-modal-card"
+        className="mc-modal-sheet"
         role="dialog"
         aria-modal="true"
         aria-labelledby="mc-pin-modal-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="sheet-header mc-modal-header">
+        <div className="mc-modal-header">
           <div className="mc-modal-title-wrap">
             {danger ? (
               <ShieldAlert size={18} className="text-red" />
             ) : (
               <Lock size={18} className="text-cyan" />
             )}
-            <h2 id="mc-pin-modal-title">{title}</h2>
+            <h2 id="mc-pin-modal-title" className="mc-pin-modal-title">{title}</h2>
           </div>
           <button
             type="button"
@@ -143,7 +148,11 @@ export default function PinConfirmModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="sheet-body mc-modal-body">
+        <form
+          onSubmit={handleSubmit}
+          className="mc-modal-body"
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
           {description && <p className="mc-modal-desc">{description}</p>}
 
           {biometricReady && (
@@ -194,7 +203,7 @@ export default function PinConfirmModal({
             </div>
           )}
 
-          <div className="sheet-footer mc-modal-actions">
+          <div className="mc-modal-actions">
             <button
               type="button"
               className="btn btn-secondary flex-1"

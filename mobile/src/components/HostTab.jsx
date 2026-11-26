@@ -48,6 +48,8 @@ import {
   setBiometricEnabled,
   setBiometricPinHelper,
 } from '../utils/biometric.js';
+import { nativeDownloadAndInstallApk, copyToClipboard } from '../utils/native.js';
+import { normalizeServerUrl } from '../api/client.js';
 
 const REFRESH_MODES = [
   { id: 'manual', label: 'Manual', ms: 0 },
@@ -85,6 +87,16 @@ const QUICK_KEYS = [
   'F5',
 ];
 
+const FS_QUICK_KEYS = [
+  { label: 'Esc', key: 'Escape' },
+  { label: 'Enter', key: 'Enter' },
+  { label: 'Tab', key: 'Tab' },
+  { label: 'Alt+Tab', key: 'Alt+Tab' },
+  { label: 'Win+D', key: 'Win+D' },
+  { label: 'Ctrl+C', key: 'Ctrl+C' },
+  { label: 'Ctrl+V', key: 'Ctrl+V' },
+];
+
 const QUICK_APPS = [
   { id: 'antigravity', label: 'Antigravity' },
   { id: 'vscode', label: 'VS Code' },
@@ -111,6 +123,22 @@ function extractAuth(authResult) {
     pin: authResult.pin || '',
     elevatedToken: authResult.elevatedToken || '',
   };
+}
+
+function is403Error(err) {
+  return (
+    err?.status === 403 ||
+    err?.data?.code === 'PIN_REQUIRED' ||
+    err?.data?.code === 'INVALID_PIN'
+  );
+}
+
+function getTouchDistance(touches) {
+  if (!touches || touches.length < 2) return 0;
+  return Math.hypot(
+    touches[0].clientX - touches[1].clientX,
+    touches[0].clientY - touches[1].clientY,
+  );
 }
 
 function formatUptime(sec) {
@@ -145,7 +173,10 @@ function formatPercent(val) {
 export default function HostTab({
   api,
   serverUrl = '',
+  token = '',
   elevatedToken = '',
+  isElevatedValid = false,
+  onClearElevated,
   requestedSubTab = null,
   onRequestPin,
   onEnsureElevated,
@@ -206,8 +237,14 @@ export default function HostTab({
   const [screenFullscreen, setScreenFullscreen] = useState(false);
   const [fsHudVisible, setFsHudVisible] = useState(true);
   const [fsKeyboardOpen, setFsKeyboardOpen] = useState(false);
+  const [fsQuickKeysOpen, setFsQuickKeysOpen] = useState(false);
   const [fsZoom, setFsZoom] = useState(1);
   const [fsRotated, setFsRotated] = useState(false);
+  const [imgNaturalSize, setImgNaturalSize] = useState({ width: 16, height: 9 });
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 390,
+    height: typeof window !== 'undefined' ? window.innerHeight : 844,
+  }));
 
   // Apps & Clipboard state
   const [clipText, setClipText] = useState('');
@@ -221,6 +258,13 @@ export default function HostTab({
 
   const activeBlobUrlRef = useRef('');
   const screenImgRef = useRef(null);
+  const frameInFlightRef = useRef(false);
+  const frameAbortRef = useRef(null);
+  const mountedSubTabRef = useRef(false);
+  const touchStartDistRef = useRef(0);
+  const touchStartZoomRef = useRef(1);
+  const isPinchingRef = useRef(false);
+  const pinchTimerRef = useRef(null);
 
   const revokeActiveBlob = useCallback(() => {
     if (activeBlobUrlRef.current && activeBlobUrlRef.current.startsWith('blob:')) {
@@ -233,7 +277,13 @@ export default function HostTab({
     activeBlobUrlRef.current = '';
   }, []);
 
-  useEffect(() => () => revokeActiveBlob(), [revokeActiveBlob]);
+  useEffect(() => {
+    return () => {
+      revokeActiveBlob();
+      frameAbortRef.current?.abort();
+      if (pinchTimerRef.current) clearTimeout(pinchTimerRef.current);
+    };
+  }, [revokeActiveBlob]);
 
   // Sync subTab from Android home-screen widget deep link
   useEffect(() => {
@@ -318,7 +368,10 @@ export default function HostTab({
 
   const fetchFrame = useCallback(
     async (monitorOverride) => {
-      if (!api?.fetchScreenFrame) return;
+      if (!api?.fetchScreenFrame || frameInFlightRef.current) return;
+      frameInFlightRef.current = true;
+      const controller = new AbortController();
+      frameAbortRef.current = controller;
       setFrameLoading(true);
       setErrorMsg('');
       try {
@@ -330,6 +383,7 @@ export default function HostTab({
           quality: preset.quality,
           scale: preset.scale,
           monitor: targetMonitor,
+          signal: controller.signal,
         });
         let nextUrl = '';
         if (typeof result === 'string') {
@@ -346,8 +400,13 @@ export default function HostTab({
         activeBlobUrlRef.current = nextUrl;
         setFrameUrl(nextUrl);
       } catch (err) {
+        if (err?.name === 'AbortError') return;
         setErrorMsg(err?.message || 'Failed to capture laptop screen.');
       } finally {
+        if (frameAbortRef.current === controller) {
+          frameAbortRef.current = null;
+        }
+        frameInFlightRef.current = false;
         setFrameLoading(false);
       }
     },
@@ -377,7 +436,16 @@ export default function HostTab({
     }
   }, [api]);
 
+  // Always load laptop health on mount (even on widget deep-link to screen or apps)
   useEffect(() => {
+    loadLaptopHealth();
+  }, [loadLaptopHealth]);
+
+  useEffect(() => {
+    if (!mountedSubTabRef.current) {
+      mountedSubTabRef.current = true;
+      if (subTab === 'laptop') return;
+    }
     if (subTab === 'laptop') {
       loadLaptopHealth();
     } else if (subTab === 'screen') {
@@ -411,18 +479,28 @@ export default function HostTab({
     return () => clearInterval(timer);
   }, [subTab, refreshMode, fetchFrame]);
 
-  // Escape key exits Full-Screen Screen Peek cleanly
+  // Escape key exits Full-Screen Screen Peek cleanly & resize updates viewportSize
   useEffect(() => {
     if (!screenFullscreen) return undefined;
+    const syncViewport = () => {
+      setViewportSize({
+        width: window.innerWidth || 390,
+        height: window.innerHeight || 844,
+      });
+    };
+    syncViewport();
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
         setScreenFullscreen(false);
         setFsKeyboardOpen(false);
+        setFsQuickKeysOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', syncViewport);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', syncViewport);
       try {
         window.screen?.orientation?.unlock?.();
       } catch {
@@ -453,13 +531,19 @@ export default function HostTab({
       health?.autostartInstalled ?? health?.autostart?.installed ?? health?.autostartEnabled ?? health?.autostart,
     );
     const nextEnabled = !currentlyInstalled;
-    const auth = await onRequestPin?.({
-      title: nextEnabled ? 'Install 24/7 Auto-Start' : 'Uninstall 24/7 Auto-Start',
-      description: nextEnabled
-        ? 'Register Antigravity Pocket Bridge to start automatically with Windows/host?'
-        : 'Remove 24/7 auto-start service from the host?',
-      danger: !nextEnabled,
-    });
+    let auth = null;
+    try {
+      auth = await onRequestPin?.({
+        title: nextEnabled ? 'Install 24/7 Auto-Start' : 'Uninstall 24/7 Auto-Start',
+        description: nextEnabled
+          ? 'Register Antigravity Pocket Bridge to start automatically with Windows/host?'
+          : 'Remove 24/7 auto-start service from the host?',
+        danger: !nextEnabled,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN verification canceled.');
+      return;
+    }
     const { pin } = extractAuth(auth);
     if (!pin) return;
 
@@ -470,6 +554,7 @@ export default function HostTab({
       setStatusMsg(`24/7 Auto-Start ${nextEnabled ? 'installed' : 'removed'}.`);
       await loadLaptopHealth();
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Failed to update auto-start service.');
     } finally {
       setAutostartBusy(false);
@@ -491,11 +576,17 @@ export default function HostTab({
       setErrorMsg('Biometric hardware is unavailable on this device or browser.');
       return;
     }
-    const auth = await onRequestPin?.({
-      title: 'Enable Fingerprint Quick Unlock',
-      description: 'Verify your 6-digit Pocket PIN once to enable Fingerprint Quick Unlock.',
-      danger: false,
-    });
+    let auth = null;
+    try {
+      auth = await onRequestPin?.({
+        title: 'Enable Fingerprint Quick Unlock',
+        description: 'Verify your 6-digit Pocket PIN once to enable Fingerprint Quick Unlock.',
+        danger: false,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN verification canceled.');
+      return;
+    }
     const { pin } = extractAuth(auth);
     if (!pin) return;
 
@@ -511,6 +602,7 @@ export default function HostTab({
       onBiometricChanged?.();
       setStatusMsg('Fingerprint Quick Unlock enabled.');
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Invalid PIN — Fingerprint Quick Unlock not enabled.');
     } finally {
       setBioBusy(false);
@@ -554,44 +646,40 @@ export default function HostTab({
 
   async function handleDownloadApk() {
     const apk = health?.apk || {};
+    if (!health?.apk || apk.exists === false) {
+      setErrorMsg('No APK build found on laptop bridge.');
+      return;
+    }
     setErrorMsg('');
-    setStatusMsg('');
-    if (typeof api?.downloadApkBlob === 'function') {
-      try {
-        setStatusMsg('Downloading latest APK from laptop...');
-        const { url } = await api.downloadApkBlob();
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = apk.filename || 'antigravity-pocket-debug.apk';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 15000);
-        setStatusMsg('APK download started.');
-        return;
-      } catch (err) {
-        setErrorMsg(err?.message || 'Failed to download APK.');
-        return;
-      }
+    setStatusMsg('Downloading & launching APK installer...');
+    try {
+      await nativeDownloadAndInstallApk({
+        url: `${normalizeServerUrl(serverUrl)}/api/host/apk/download`,
+        token,
+        filename: apk.filename || 'antigravity-pocket-debug.apk',
+        fallbackBlobFn: () => api.downloadApkBlob(),
+      });
+      setStatusMsg('APK download / installer ready.');
+    } catch (err) {
+      setErrorMsg(err?.message || 'Failed to download APK.');
     }
-    const rawPath = apk.downloadUrl || apk.url || '/api/host/apk/download';
-    let targetUrl = rawPath;
-    if (!/^https?:\/\//i.test(rawPath)) {
-      const base = String(serverUrl || '').trim().replace(/\/+$/, '');
-      targetUrl = base ? `${base}${rawPath.startsWith('/') ? '' : '/'}${rawPath}` : rawPath;
-    }
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
   }
 
   async function handlePowerAction(act) {
     if (!api?.hostPower || powerBusy) return;
-    const auth = await onRequestPin?.({
-      title: `Confirm ${act.label}`,
-      description: `Execute "${act.label}" on the host laptop now?`,
-      danger: act.danger,
-    });
-    const { pin, elevatedToken: authToken } = extractAuth(auth);
-    if (!pin && !authToken) return;
+    let auth = null;
+    try {
+      auth = await onRequestPin?.({
+        title: `Confirm ${act.label}`,
+        description: `Execute "${act.label}" on the host laptop now?`,
+        danger: act.danger,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN verification canceled.');
+      return;
+    }
+    const { pin, elevatedToken: authElev } = extractAuth(auth);
+    if (!pin && !authElev) return;
 
     setPowerBusy(act.id);
     setErrorMsg('');
@@ -600,10 +688,11 @@ export default function HostTab({
       if (api.hostPower.length >= 2) {
         await api.hostPower(act.id, pin);
       } else {
-        await api.hostPower({ action: act.id, pin, elevatedToken: authToken || elevatedToken });
+        await api.hostPower({ action: act.id, pin, elevatedToken: authElev || undefined });
       }
       setStatusMsg(`${act.label} command sent.`);
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || `Failed to execute ${act.label}.`);
     } finally {
       setPowerBusy('');
@@ -645,15 +734,21 @@ export default function HostTab({
 
   async function handlePanicKill() {
     if (!api?.hostPanic || panicBusy) return;
-    const auth = await onRequestPin?.({
-      title: 'PANIC KILL SWITCH',
-      description: rotateSecret
-        ? 'Stop ALL agents & terminals AND rotate pairing secret (revokes all phones)?'
-        : 'Immediately stop ALL running agents & terminal processes?',
-      danger: true,
-    });
-    const { pin, elevatedToken: authToken } = extractAuth(auth);
-    if (!pin && !authToken) return;
+    let auth = null;
+    try {
+      auth = await onRequestPin?.({
+        title: 'PANIC KILL SWITCH',
+        description: rotateSecret
+          ? 'Stop ALL agents & terminals AND rotate pairing secret (revokes all phones)?'
+          : 'Immediately stop ALL running agents & terminal processes?',
+        danger: true,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN verification canceled.');
+      return;
+    }
+    const { pin, elevatedToken: authElev } = extractAuth(auth);
+    if (!pin && !authElev) return;
 
     setPanicBusy(true);
     setErrorMsg('');
@@ -661,12 +756,13 @@ export default function HostTab({
     try {
       const res = await api.hostPanic({
         pin,
-        elevatedToken: authToken || elevatedToken,
+        elevatedToken: authElev || undefined,
         rotateSecret,
       });
       setStatusMsg('Panic stop executed: all agents and terminals terminated.');
       onPanicDone?.(res);
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Panic kill switch failed.');
     } finally {
       setPanicBusy(false);
@@ -674,21 +770,27 @@ export default function HostTab({
   }
 
   // Screen Peek touch & input handlers
+  async function ensureTokenForInput() {
+    if (isElevatedValid && elevatedToken) return elevatedToken;
+    try {
+      return (await onEnsureElevated?.()) || '';
+    } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
+      setErrorMsg(err?.message || 'PIN verification canceled or failed.');
+      return '';
+    }
+  }
+
   async function handleToggleTouchControl() {
     if (touchUnlocked) {
       setTouchUnlocked(false);
       setDragStart(null);
       return;
     }
-    const token = elevatedToken || (await onEnsureElevated?.());
-    if (token) {
+    const elevTok = await ensureTokenForInput();
+    if (elevTok) {
       setTouchUnlocked(true);
     }
-  }
-
-  async function ensureTokenForInput() {
-    if (elevatedToken) return elevatedToken;
-    return (await onEnsureElevated?.()) || '';
   }
 
   function handleSelectMonitor(monitorId) {
@@ -698,6 +800,7 @@ export default function HostTab({
   }
 
   async function handleScreenTap(e, { rotated = false } = {}) {
+    if (isPinchingRef.current) return;
     const targetEl = e.currentTarget || screenImgRef.current;
     if (!touchUnlocked || !targetEl || !api?.screenInput) return;
     const rect = targetEl.getBoundingClientRect();
@@ -717,8 +820,8 @@ export default function HostTab({
       setTapDot({ xPct: nx * 100, yPct: ny * 100, key: Date.now() });
       setTimeout(() => setTapDot(null), 650);
 
-      const token = await ensureTokenForInput();
-      if (!token) return;
+      const elevTok = await ensureTokenForInput();
+      if (!elevTok) return;
       setInputBusy(true);
       setErrorMsg('');
       try {
@@ -729,10 +832,11 @@ export default function HostTab({
           toNx: nx,
           toNy: ny,
           monitor: selectedMonitor,
-          elevatedToken: token,
+          elevatedToken: elevTok,
         });
         setTimeout(() => fetchFrame(), 220);
       } catch (err) {
+        if (is403Error(err)) onClearElevated?.();
         setErrorMsg(err?.message || 'Screen drag failed.');
       } finally {
         setInputBusy(false);
@@ -743,8 +847,8 @@ export default function HostTab({
     setTapDot({ xPct: nx * 100, yPct: ny * 100, key: Date.now() });
     setTimeout(() => setTapDot(null), 650);
 
-    const token = await ensureTokenForInput();
-    if (!token) return;
+    const elevTok = await ensureTokenForInput();
+    if (!elevTok) return;
     setInputBusy(true);
     setErrorMsg('');
     try {
@@ -753,10 +857,11 @@ export default function HostTab({
         nx,
         ny,
         monitor: selectedMonitor,
-        elevatedToken: token,
+        elevatedToken: elevTok,
       });
       setTimeout(() => fetchFrame(), 220);
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Screen tap failed.');
     } finally {
       setInputBusy(false);
@@ -773,6 +878,7 @@ export default function HostTab({
   function closeFullscreenPeek() {
     setScreenFullscreen(false);
     setFsKeyboardOpen(false);
+    setFsQuickKeysOpen(false);
     try {
       window.screen?.orientation?.unlock?.();
     } catch {
@@ -783,28 +889,68 @@ export default function HostTab({
   function stepZoom(delta) {
     setFsZoom((prev) => {
       const next = Math.round((prev + delta) * 100) / 100;
-      return Math.max(1, Math.min(2.5, next));
+      return Math.max(1, Math.min(3.5, next));
     });
+  }
+
+  function handleStageTouchStart(e) {
+    if (e.touches.length === 2) {
+      if (pinchTimerRef.current) {
+        clearTimeout(pinchTimerRef.current);
+        pinchTimerRef.current = null;
+      }
+      isPinchingRef.current = true;
+      touchStartDistRef.current = getTouchDistance(e.touches);
+      touchStartZoomRef.current = fsZoom;
+    }
+  }
+
+  function handleStageTouchMove(e) {
+    if (e.touches.length === 2 && touchStartDistRef.current > 0) {
+      isPinchingRef.current = true;
+      const dist = getTouchDistance(e.touches);
+      if (dist > 0) {
+        const scaled = touchStartZoomRef.current * (dist / touchStartDistRef.current);
+        const clamped = Math.max(1, Math.min(3.5, Math.round(scaled * 100) / 100));
+        setFsZoom(clamped);
+      }
+    }
+  }
+
+  function handleStageTouchEnd(e) {
+    if (e.touches.length < 2 && isPinchingRef.current) {
+      touchStartDistRef.current = 0;
+      if (pinchTimerRef.current) clearTimeout(pinchTimerRef.current);
+      pinchTimerRef.current = setTimeout(() => {
+        isPinchingRef.current = false;
+        pinchTimerRef.current = null;
+      }, 180);
+    }
   }
 
   async function sendScreenKeyOrScroll(payload) {
     if (!api?.screenInput || inputBusy) return;
-    const token = await ensureTokenForInput();
-    if (!token) return;
+    const elevTok = await ensureTokenForInput();
+    if (!elevTok) return;
     setInputBusy(true);
     setErrorMsg('');
     try {
       await api.screenInput({
         ...payload,
         ...(selectedMonitor !== undefined ? { monitor: selectedMonitor } : {}),
-        elevatedToken: token,
+        elevatedToken: elevTok,
       });
       setTimeout(() => fetchFrame(), 220);
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Screen input failed.');
     } finally {
       setInputBusy(false);
     }
+  }
+
+  function sendKeyPress(key) {
+    return sendScreenKeyOrScroll({ action: 'key', key });
   }
 
   async function handleTypeSubmit(e) {
@@ -835,15 +981,16 @@ export default function HostTab({
 
   async function handlePushClipboard() {
     if (!api?.setClipboard || clipBusy) return;
-    const token = await ensureTokenForInput();
-    if (!token) return;
+    const elevTok = await ensureTokenForInput();
+    if (!elevTok) return;
     setClipBusy(true);
     setErrorMsg('');
     setStatusMsg('');
     try {
-      await api.setClipboard({ text: clipText, elevatedToken: token });
+      await api.setClipboard({ text: clipText, elevatedToken: elevTok });
       setStatusMsg('Pushed clipboard text to laptop.');
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Failed to push clipboard to laptop.');
     } finally {
       setClipBusy(false);
@@ -852,29 +999,27 @@ export default function HostTab({
 
   async function handleCopyToPhone() {
     setErrorMsg('');
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Phone clipboard API unavailable.');
-      }
-      await navigator.clipboard.writeText(clipText);
+    const ok = await copyToClipboard(clipText);
+    if (ok) {
       setStatusMsg('Copied text to phone clipboard.');
-    } catch (err) {
-      setErrorMsg(err?.message || 'Unable to copy to phone clipboard.');
+    } else {
+      setErrorMsg('Unable to copy to phone clipboard.');
     }
   }
 
   async function handleLaunchApp(app) {
     if (!api?.launchApp || launchingAppId) return;
-    const token = await ensureTokenForInput();
-    if (!token) return;
+    const elevTok = await ensureTokenForInput();
+    if (!elevTok) return;
     setLaunchingAppId(app.id);
     setErrorMsg('');
     setStatusMsg('');
     try {
-      await api.launchApp({ appId: app.id, elevatedToken: token });
+      await api.launchApp({ appId: app.id, elevatedToken: elevTok });
       setStatusMsg(`Launched ${app.label} on laptop.`);
       setTimeout(() => loadProcessesAndWindows(), 600);
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || `Failed to launch ${app.label}.`);
     } finally {
       setLaunchingAppId('');
@@ -883,8 +1028,8 @@ export default function HostTab({
 
   async function handleFocusAndPeek(win) {
     if (!api?.focusWindow || procBusyKey) return;
-    const token = await ensureTokenForInput();
-    if (!token) return;
+    const elevTok = await ensureTokenForInput();
+    if (!elevTok) return;
     const key = `focus-${win.pid ?? ''}-${win.hwnd ?? ''}`;
     setProcBusyKey(key);
     setErrorMsg('');
@@ -893,11 +1038,12 @@ export default function HostTab({
       await api.focusWindow({
         pid: win.pid,
         hwnd: win.hwnd,
-        elevatedToken: token,
+        elevatedToken: elevTok,
       });
       setSubTab('screen');
       setTimeout(() => fetchFrame(), 250);
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || 'Failed to focus window.');
     } finally {
       setProcBusyKey('');
@@ -907,13 +1053,19 @@ export default function HostTab({
   async function handleKillProcess(proc) {
     if (!api?.killProcess || procBusyKey || !proc?.pid) return;
     const label = proc.name || proc.processName || `PID ${proc.pid}`;
-    const auth = await onRequestPin?.({
-      title: 'Kill Process',
-      description: `Terminate "${label}" (PID ${proc.pid}) on the laptop?`,
-      danger: true,
-    });
-    const { pin, elevatedToken: authToken } = extractAuth(auth);
-    if (!pin && !authToken) return;
+    let auth = null;
+    try {
+      auth = await onRequestPin?.({
+        title: 'Kill Process',
+        description: `Terminate "${label}" (PID ${proc.pid}) on the laptop?`,
+        danger: true,
+      });
+    } catch (err) {
+      setErrorMsg(err?.message || 'PIN verification canceled.');
+      return;
+    }
+    const { pin, elevatedToken: authElev } = extractAuth(auth);
+    if (!pin && !authElev) return;
 
     const key = `kill-${proc.pid}`;
     setProcBusyKey(key);
@@ -922,12 +1074,14 @@ export default function HostTab({
     try {
       await api.killProcess({
         pid: proc.pid,
+        name: proc.name || proc.processName,
         pin,
-        elevatedToken: authToken || elevatedToken,
+        elevatedToken: authElev || undefined,
       });
       setStatusMsg(`Terminated ${label} (PID ${proc.pid}).`);
       await loadProcessesAndWindows();
     } catch (err) {
+      if (is403Error(err)) onClearElevated?.();
       setErrorMsg(err?.message || `Failed to kill ${label}.`);
     } finally {
       setProcBusyKey('');
@@ -1259,10 +1413,16 @@ export default function HostTab({
                   <Download size={15} className="text-cyan" />
                   Pocket APK Self-Update
                 </span>
+                {(!apkInfo || apkInfo.exists === false) && (
+                  <span className="sentry-status-chip chip-muted">APK Missing</span>
+                )}
               </div>
-              {apkInfo ? (
+              {apkInfo && apkInfo.exists !== false ? (
                 <div className="mc-apk-meta text-muted meta-sub-text">
-                  <div>Built: {apkInfo.builtAt || apkInfo.timestamp || 'Unknown'}</div>
+                  <div>
+                    Built:{' '}
+                    {apkInfo.updatedAt || apkInfo.builtAt || apkInfo.timestamp || 'Unknown'}
+                  </div>
                   <div>
                     Size: {formatBytes(apkInfo.sizeBytes ?? apkInfo.size)} • SHA-256:{' '}
                     {apkInfo.sha256 ? String(apkInfo.sha256).slice(0, 12) : '—'}
@@ -1270,16 +1430,19 @@ export default function HostTab({
                 </div>
               ) : (
                 <div className="text-muted meta-sub-text">
-                  Fetch latest Android build directly from your laptop bridge.
+                  {apkInfo?.exists === false
+                    ? 'No APK build found on laptop bridge yet.'
+                    : 'Fetch latest Android build directly from your laptop bridge.'}
                 </div>
               )}
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
+                disabled={!apkInfo || apkInfo.exists === false}
                 onClick={handleDownloadApk}
               >
                 <Download size={13} />
-                <span>Download Latest APK</span>
+                <span>Download &amp; Install APK</span>
               </button>
             </section>
 
@@ -1824,7 +1987,36 @@ export default function HostTab({
         )}
       </main>
 
-      {screenFullscreen && (
+      {screenFullscreen && (() => {
+        const fsAspect = imgNaturalSize.width / Math.max(1, imgNaturalSize.height);
+        const availW = Math.max(
+          200,
+          Math.round(viewportSize.width * (!fsHudVisible && fsZoom === 1 ? 0.95 : 0.96)),
+        );
+        const availH = Math.max(
+          200,
+          Math.round(
+            !fsHudVisible && fsZoom === 1
+              ? viewportSize.height * 0.95
+              : viewportSize.height - (fsHudVisible ? 124 : 20),
+          ),
+        );
+        const rotBaseUnrotH = Math.min(availW, availH / fsAspect);
+        const rotBaseUnrotW = rotBaseUnrotH * fsAspect;
+        const rotBoxW = Math.round(rotBaseUnrotH * fsZoom);
+        const rotBoxH = Math.round(rotBaseUnrotW * fsZoom);
+
+        const handleImgLoad = (e) => {
+          const nw = e.currentTarget?.naturalWidth;
+          const nh = e.currentTarget?.naturalHeight;
+          if (nw && nh) {
+            setImgNaturalSize((prev) =>
+              prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh },
+            );
+          }
+        };
+
+        return (
         <div
           className="mc-fs-overlay"
           role="dialog"
@@ -1880,7 +2072,7 @@ export default function HostTab({
                   <button
                     type="button"
                     className="filter-pill"
-                    disabled={fsZoom >= 2.5}
+                    disabled={fsZoom >= 3.5}
                     onClick={() => stepZoom(0.5)}
                     aria-label="Zoom in"
                   >
@@ -1897,6 +2089,16 @@ export default function HostTab({
                 >
                   <RotateCw size={12} />
                   <span>90°</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`filter-pill ${fsQuickKeysOpen ? 'is-active' : ''}`}
+                  onClick={() => setFsQuickKeysOpen((v) => !v)}
+                  aria-label="Toggle quick hotkeys"
+                  title="Quick Keys"
+                >
+                  <span>Keys</span>
                 </button>
 
                 <button
@@ -1974,6 +2176,22 @@ export default function HostTab({
 
                 {errorMsg && <span className="mc-fs-err truncate">{errorMsg}</span>}
               </div>
+
+              {fsQuickKeysOpen && (
+                <div className="mc-fs-hud-row" role="toolbar" aria-label="Quick hotkeys">
+                  {FS_QUICK_KEYS.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      className="filter-pill"
+                      disabled={inputBusy}
+                      onClick={() => sendKeyPress(item.key)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <div className="mc-fs-mini-pill">
@@ -1997,57 +2215,111 @@ export default function HostTab({
             </div>
           )}
 
-          <div className="mc-fs-stage">
+          <div
+            className="mc-fs-stage"
+            style={
+              fsZoom > 1 || fsRotated
+                ? { alignItems: 'flex-start', justifyContent: 'flex-start' }
+                : undefined
+            }
+            onTouchStart={handleStageTouchStart}
+            onTouchMove={handleStageTouchMove}
+            onTouchEnd={handleStageTouchEnd}
+            onTouchCancel={handleStageTouchEnd}
+          >
             {frameUrl ? (
-              <div
-                className={`mc-fs-frame-wrap ${fsRotated ? 'is-rotated' : ''}`}
-                style={
-                  fsRotated
-                    ? {
-                        width: fsZoom > 1 ? `${Math.round(82 * fsZoom)}vh` : 'auto',
-                      }
-                    : {
-                        width: fsZoom > 1 ? `${Math.round(100 * fsZoom)}%` : 'auto',
-                      }
-                }
-              >
-                <img
-                  src={frameUrl}
-                  alt="Full screen laptop desktop peek"
-                  className={`mc-fs-img ${fsRotated ? 'is-rotated' : ''} ${
-                    fsZoom === 1 && !fsRotated ? 'is-fit' : ''
-                  } ${touchUnlocked ? 'is-interactive' : ''}`}
+              fsRotated ? (
+                <div
+                  className="mc-fs-rot-wrap"
+                  style={{
+                    width: `${rotBoxW}px`,
+                    height: `${rotBoxH}px`,
+                    margin: 'auto',
+                    position: 'relative',
+                    flexShrink: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <div
+                    className="mc-fs-frame-wrap is-rotated"
+                    style={{
+                      width: `${rotBoxH}px`,
+                      height: `${rotBoxW}px`,
+                      flexShrink: 0,
+                      transform: 'rotate(90deg)',
+                      transformOrigin: 'center center',
+                    }}
+                  >
+                    <img
+                      src={frameUrl}
+                      alt="Full screen laptop desktop peek"
+                      className={`mc-fs-img is-rotated ${touchUnlocked ? 'is-interactive' : ''}`}
+                      style={{ width: '100%', height: '100%', display: 'block' }}
+                      onLoad={handleImgLoad}
+                      onClick={(e) => handleScreenTap(e, { rotated: true })}
+                    />
+                    {dragStart && (
+                      <span
+                        className="mc-drag-start-marker"
+                        style={{ left: `${dragStart.xPct}%`, top: `${dragStart.yPct}%` }}
+                        title="Drag start"
+                      />
+                    )}
+                    {tapDot && (
+                      <span
+                        key={tapDot.key}
+                        className="mc-tap-ripple"
+                        style={{ left: `${tapDot.xPct}%`, top: `${tapDot.yPct}%` }}
+                      />
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className="mc-fs-frame-wrap"
                   style={
-                    fsRotated && fsZoom === 1
-                      ? { maxWidth: '82vh', maxHeight: '92vw', width: 'auto', height: 'auto' }
-                      : fsRotated
-                        ? { width: '100%', height: 'auto' }
-                        : fsZoom === 1
-                          ? {
-                              maxWidth: '96vw',
-                              maxHeight: fsHudVisible ? 'calc(100vh - 116px)' : 'calc(100vh - 24px)',
-                              width: 'auto',
-                              height: 'auto',
-                            }
-                          : { width: '100%', height: 'auto' }
+                    fsZoom > 1
+                      ? { width: `${Math.round(100 * fsZoom)}%`, margin: 'auto' }
+                      : { margin: 'auto' }
                   }
-                  onClick={(e) => handleScreenTap(e, { rotated: fsRotated })}
-                />
-                {dragStart && (
-                  <span
-                    className="mc-drag-start-marker"
-                    style={{ left: `${dragStart.xPct}%`, top: `${dragStart.yPct}%` }}
-                    title="Drag start"
+                >
+                  <img
+                    src={frameUrl}
+                    alt="Full screen laptop desktop peek"
+                    className={`mc-fs-img ${fsZoom === 1 ? 'is-fit' : ''} ${
+                      touchUnlocked ? 'is-interactive' : ''
+                    }`}
+                    style={
+                      fsZoom === 1
+                        ? {
+                            maxWidth: !fsHudVisible ? '95vw' : '96vw',
+                            maxHeight: fsHudVisible ? 'calc(100vh - 124px)' : '95vh',
+                            width: 'auto',
+                            height: 'auto',
+                          }
+                        : { width: '100%', height: 'auto' }
+                    }
+                    onLoad={handleImgLoad}
+                    onClick={(e) => handleScreenTap(e, { rotated: false })}
                   />
-                )}
-                {tapDot && (
-                  <span
-                    key={tapDot.key}
-                    className="mc-tap-ripple"
-                    style={{ left: `${tapDot.xPct}%`, top: `${tapDot.yPct}%` }}
-                  />
-                )}
-              </div>
+                  {dragStart && (
+                    <span
+                      className="mc-drag-start-marker"
+                      style={{ left: `${dragStart.xPct}%`, top: `${dragStart.yPct}%` }}
+                      title="Drag start"
+                    />
+                  )}
+                  {tapDot && (
+                    <span
+                      key={tapDot.key}
+                      className="mc-tap-ripple"
+                      style={{ left: `${tapDot.xPct}%`, top: `${tapDot.yPct}%` }}
+                    />
+                  )}
+                </div>
+              )
             ) : (
               <div className="mc-loading-row">
                 {frameLoading ? (
@@ -2110,7 +2382,7 @@ export default function HostTab({
                     type="button"
                     className="filter-pill"
                     disabled={inputBusy}
-                    onClick={() => sendScreenKeyOrScroll({ action: 'key', key: k })}
+                    onClick={() => sendKeyPress(k)}
                   >
                     {k}
                   </button>
@@ -2119,7 +2391,8 @@ export default function HostTab({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

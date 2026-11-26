@@ -412,6 +412,7 @@ export default function HubTab({
       {subTab === 'sentry' ? (
         <div className="mc-embedded-sentry">
           <SentryControlTab
+            embedded={true}
             controlData={sentryControlData}
             loading={loadingSentry}
             onRefresh={onRefreshSentry}
@@ -477,12 +478,27 @@ export default function HubTab({
               ) : (
                 socialAccounts.map((acc) => {
                   const accId = acc.id || acc.accountId || acc.platform;
-                  const followers = Number(acc.followers ?? acc.followerCount ?? 0);
-                  const following = Number(acc.following ?? acc.followingCount ?? 0);
-                  const gained = Number(acc.gained ?? acc.newFollowers ?? 0);
-                  const lost = Number(acc.lost ?? acc.unfollowers ?? 0);
+                  const diffCounts =
+                    socialData?.diffsSummary?.[accId]?.counts ||
+                    socialData?.diffsSummary?.[acc.platform]?.counts ||
+                    {};
+                  const followers = Number(
+                    acc.metrics?.followers ?? acc.followers ?? acc.followerCount ?? 0,
+                  );
+                  const following = Number(
+                    acc.metrics?.following ?? acc.following ?? acc.followingCount ?? 0,
+                  );
+                  const gained = Number(
+                    diffCounts.gained ?? diffCounts.newFollowers ?? acc.gained ?? 0,
+                  );
+                  const lost = Number(
+                    diffCounts.lost ?? diffCounts.unfollowers ?? acc.lost ?? 0,
+                  );
                   const notBack = Number(
-                    acc.notFollowingBack ?? acc.nonMutuals ?? 0,
+                    diffCounts.notFollowingBack ??
+                      diffCounts.nonMutuals ??
+                      acc.notFollowingBack ??
+                      0,
                   );
                   return (
                     <section key={accId} className="card sentry-section-card mc-card">
@@ -548,11 +564,19 @@ export default function HubTab({
                     {socialActivity.slice(0, 12).map((item, idx) => (
                       <div key={item?.id || `soc-act-${idx}`} className="mc-feed-item">
                         <div className="mc-feed-title">
-                          {item?.label || item?.action || item?.message || String(item)}
+                          {typeof item === 'string'
+                            ? item
+                            : item?.title || item?.label || item?.action || item?.message || 'Activity'}
                         </div>
-                        {(item?.platform || item?.timestamp || item?.createdAt) && (
+                        {item?.detail && (
+                          <div className="text-muted meta-sub-text">{item.detail}</div>
+                        )}
+                        {(item?.platform || item?.at || item?.timestamp || item?.createdAt) && (
                           <div className="text-muted meta-sub-text">
-                            {[item.platform, formatTime(item.timestamp || item.createdAt)]
+                            {[
+                              item.platform,
+                              formatTime(item.at || item.timestamp || item.createdAt),
+                            ]
                               .filter(Boolean)
                               .join(' • ')}
                           </div>
@@ -745,8 +769,10 @@ export default function HubTab({
                           <div className="mc-feed-title">
                             {item.title || item.tool || item.action || 'Action Approval Required'}
                           </div>
-                          {item.description && (
-                            <div className="text-muted meta-sub-text">{item.description}</div>
+                          {(item.detail || item.description) && (
+                            <div className="text-muted meta-sub-text">
+                              {item.detail || item.description}
+                            </div>
                           )}
                           {item.command && <pre className="tool-pre">{item.command}</pre>}
                           <div className="mc-row-actions">

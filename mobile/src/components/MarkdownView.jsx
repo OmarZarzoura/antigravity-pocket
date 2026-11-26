@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Copy, Check } from 'lucide-react';
+import { openExternalUrl, copyToClipboard } from '../utils/native.js';
 
 function isSafeUrl(url) {
   try {
@@ -39,13 +40,18 @@ function renderInline(text, keyPrefix = 'in') {
     } else if (token.startsWith('[')) {
       const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
       if (linkMatch && isSafeUrl(linkMatch[2])) {
+        const href = linkMatch[2];
         tokens.push(
           <a
             key={key}
-            href={linkMatch[2]}
+            href={href}
             target="_blank"
             rel="noopener noreferrer"
             className="md-link"
+            onClick={(e) => {
+              e.preventDefault();
+              openExternalUrl(href);
+            }}
           >
             {linkMatch[1]}
           </a>,
@@ -72,9 +78,11 @@ function CodeBlock({ language, code }) {
 
   async function handleCopy() {
     try {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      const ok = await copyToClipboard(code);
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      }
     } catch {
       // Clipboard may be unavailable in non-secure contexts
     }

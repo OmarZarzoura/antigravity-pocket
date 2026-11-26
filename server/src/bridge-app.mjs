@@ -24,8 +24,20 @@ import { createTerminalManager } from './terminal.mjs';
 import { listWorkspaces, resolveAllowedDirectory } from './workspaces.mjs';
 
 const WS_AUTH_TIMEOUT_MS = 5000;
+const TERMINAL_RECONNECT_GRACE_MS = 30_000;
 
-function isOriginAllowed(origin) {
+function getOriginSafe(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return null;
+  }
+}
+
+function isOriginAllowed(origin, tunnelManager = null) {
   if (!origin || typeof origin !== 'string') return false;
   if (origin === 'https://localhost' || origin === 'capacitor://localhost') {
     return true;
@@ -33,6 +45,10 @@ function isOriginAllowed(origin) {
   if (/^http:\/\/localhost(:\d+)?$/i.test(origin)) return true;
   if (/^http:\/\/127\.0\.0\.1(:\d+)?$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin)) return true;
+  const configuredOrigin = getOriginSafe(tunnelManager?.getTunnelConfig?.()?.publicUrl);
+  if (configuredOrigin && origin === configuredOrigin) return true;
+  const envOrigin = getOriginSafe(process.env.CLOUDFLARED_PUBLIC_URL);
+  if (envOrigin && origin === envOrigin) return true;
   return false;
 }
 
@@ -128,7 +144,7 @@ export function createBridgeApp({
 
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (isOriginAllowed(origin)) {
+    if (isOriginAllowed(origin, tunnelManager)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
@@ -148,6 +164,47 @@ export function createBridgeApp({
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set();
   const eventListeners = new Set();
+  const terminalOwnership = new Map(); // termId -> { deviceId, cleanupTimer }
+
+  function clearAllTerminalGraceTimers() {
+    for (const entry of terminalOwnership.values()) {
+      if (entry?.cleanupTimer) {
+        clearTimeout(entry.cleanupTimer);
+        entry.cleanupTimer = null;
+      }
+    }
+    terminalOwnership.clear();
+  }
+
+  function hasActiveTerminalSession(termId) {
+    if (!termId) return false;
+    if (typeof terminalManager.hasSession === 'function') {
+      return terminalManager.hasSession(termId);
+    }
+    return terminalManager.listSessions().some((s) => s.termId === termId);
+  }
+
+  function sendTermEvent(termId, deviceId, payload, fallbackWs = null) {
+    const msg = JSON.stringify(payload);
+    let sent = false;
+    for (const c of clients) {
+      if (c.authenticated && c.ws.readyState === WebSocket.OPEN && c.termIds.has(termId)) {
+        c.ws.send(msg);
+        sent = true;
+      }
+    }
+    if (!sent && deviceId) {
+      for (const c of clients) {
+        if (c.authenticated && c.ws.readyState === WebSocket.OPEN && c.deviceId === deviceId) {
+          c.ws.send(msg);
+          sent = true;
+        }
+      }
+    }
+    if (!sent && fallbackWs && fallbackWs.readyState === WebSocket.OPEN) {
+      fallbackWs.send(msg);
+    }
+  }
 
   function subscribeEvents(listener) {
     if (typeof listener !== 'function') return () => {};
@@ -309,11 +366,7 @@ export function createBridgeApp({
     const payload = { type: 'event', sessionId, event };
     const msg = JSON.stringify(payload);
     for (const client of clients) {
-      if (
-        client.authenticated &&
-        client.subscriptions.has(sessionId) &&
-        client.ws.readyState === WebSocket.OPEN
-      ) {
+      if (client.authenticated && client.ws.readyState === WebSocket.OPEN) {
         client.ws.send(msg);
       }
     }
@@ -331,6 +384,18 @@ export function createBridgeApp({
     }
   }
 
+  function closeAllWsGracefully(reason = 'Server shutting down') {
+    for (const client of clients) {
+      try {
+        if (client.ws.readyState === WebSocket.OPEN || client.ws.readyState === WebSocket.CONNECTING) {
+          client.ws.close(1001, reason);
+        }
+      } catch {
+        // Ignore socket close errors.
+      }
+    }
+  }
+
   wss.on('connection', (ws) => {
     const client = {
       ws,
@@ -342,13 +407,42 @@ export function createBridgeApp({
     };
     clients.add(client);
 
-    function cleanupClientTerminals() {
+    function scheduleClientTerminalsCleanup() {
       for (const tid of client.termIds) {
-        try {
-          terminalManager.killSession(tid);
-        } catch {
-          // Ignore cleanup errors.
+        const owned = terminalOwnership.get(tid);
+        if (!owned) continue;
+        const claimedElsewhere = Array.from(clients).some(
+          (other) =>
+            other !== client &&
+            other.authenticated &&
+            other.ws.readyState === WebSocket.OPEN &&
+            other.termIds.has(tid),
+        );
+        if (claimedElsewhere) continue;
+        if (owned.cleanupTimer) {
+          clearTimeout(owned.cleanupTimer);
         }
+        owned.cleanupTimer = setTimeout(() => {
+          const currentOwned = terminalOwnership.get(tid);
+          if (!currentOwned || currentOwned !== owned) return;
+          const activeOwner = Array.from(clients).some(
+            (other) =>
+              other.authenticated &&
+              other.ws.readyState === WebSocket.OPEN &&
+              other.termIds.has(tid),
+          );
+          if (activeOwner) {
+            currentOwned.cleanupTimer = null;
+            return;
+          }
+          terminalOwnership.delete(tid);
+          try {
+            terminalManager.killSession(tid);
+          } catch {
+            // Ignore cleanup errors.
+          }
+        }, TERMINAL_RECONNECT_GRACE_MS);
+        owned.cleanupTimer.unref?.();
       }
       client.termIds.clear();
     }
@@ -408,46 +502,116 @@ export function createBridgeApp({
           sendJson(ws, { type: 'term_exit', termId, code: 403 });
           return;
         }
+        const staleOwned = terminalOwnership.get(termId);
+        if (staleOwned?.cleanupTimer) {
+          clearTimeout(staleOwned.cleanupTimer);
+          staleOwned.cleanupTimer = null;
+        }
+        if (!hasActiveTerminalSession(termId)) {
+          terminalOwnership.delete(termId);
+        }
+        const ownerDeviceId = client.deviceId;
         try {
           terminalManager.startSession({
             termId,
             workspacePath: msg.workspacePath,
             onOutput: ({ stream, text }) => {
-              sendJson(ws, { type: 'term_output', termId, stream, text });
+              sendTermEvent(termId, ownerDeviceId, { type: 'term_output', termId, stream, text }, ws);
             },
             onExit: ({ exitCode, code }) => {
-              client.termIds.delete(termId);
-              sendJson(ws, { type: 'term_exit', termId, code: exitCode ?? code ?? 0 });
+              const owned = terminalOwnership.get(termId);
+              if (owned?.cleanupTimer) {
+                clearTimeout(owned.cleanupTimer);
+              }
+              terminalOwnership.delete(termId);
+              const exitPayload = { type: 'term_exit', termId, code: exitCode ?? code ?? 0 };
+              const exitMsg = JSON.stringify(exitPayload);
+              let notified = false;
+              for (const c of clients) {
+                const hadTerm = c.termIds.delete(termId);
+                if (
+                  c.authenticated &&
+                  c.ws.readyState === WebSocket.OPEN &&
+                  (hadTerm || (ownerDeviceId && c.deviceId === ownerDeviceId))
+                ) {
+                  c.ws.send(exitMsg);
+                  notified = true;
+                }
+              }
+              if (!notified && ws.readyState === WebSocket.OPEN) {
+                ws.send(exitMsg);
+              }
             },
           });
+          terminalOwnership.set(termId, { deviceId: ownerDeviceId, cleanupTimer: null });
           client.termIds.add(termId);
         } catch (err) {
           sendJson(ws, { type: 'term_output', termId, stream: 'stderr', text: `${err?.message || 'Failed to start terminal'}\n` });
           sendJson(ws, { type: 'term_exit', termId, code: err?.status || 500 });
         }
+      } else if (msg.type === 'term_attach' && typeof msg.termId === 'string') {
+        const termId = msg.termId.trim();
+        const owned = termId ? terminalOwnership.get(termId) : null;
+        if (owned && owned.deviceId === client.deviceId && hasActiveTerminalSession(termId)) {
+          if (owned.cleanupTimer) {
+            clearTimeout(owned.cleanupTimer);
+            owned.cleanupTimer = null;
+          }
+          client.termIds.add(termId);
+        } else {
+          sendJson(ws, { type: 'term_exit', termId: msg.termId, code: 410 });
+        }
       } else if (msg.type === 'term_input' && typeof msg.termId === 'string') {
-        if (!client.termIds.has(msg.termId)) return;
+        const termId = msg.termId;
+        if (!client.termIds.has(termId)) {
+          const owned = terminalOwnership.get(termId);
+          if (owned && owned.deviceId === client.deviceId && hasActiveTerminalSession(termId)) {
+            if (owned.cleanupTimer) {
+              clearTimeout(owned.cleanupTimer);
+              owned.cleanupTimer = null;
+            }
+            client.termIds.add(termId);
+          } else {
+            sendJson(ws, { type: 'term_exit', termId, code: 410 });
+            return;
+          }
+        }
         try {
-          terminalManager.sendInput(msg.termId, String(msg.data ?? ''));
+          terminalManager.sendInput(termId, String(msg.data ?? ''));
         } catch (err) {
-          sendJson(ws, { type: 'term_output', termId: msg.termId, stream: 'stderr', text: `${err?.message || 'Input error'}\n` });
+          if (err?.status === 404) {
+            client.termIds.delete(termId);
+            const owned = terminalOwnership.get(termId);
+            if (owned?.cleanupTimer) clearTimeout(owned.cleanupTimer);
+            terminalOwnership.delete(termId);
+            sendJson(ws, { type: 'term_exit', termId, code: 410 });
+          } else {
+            sendJson(ws, { type: 'term_output', termId, stream: 'stderr', text: `${err?.message || 'Input error'}\n` });
+          }
         }
       } else if (msg.type === 'term_kill' && typeof msg.termId === 'string') {
-        if (!client.termIds.has(msg.termId)) return;
-        client.termIds.delete(msg.termId);
-        terminalManager.killSession(msg.termId);
+        const termId = msg.termId;
+        const owned = terminalOwnership.get(termId);
+        const canKill = client.termIds.has(termId) || (owned && owned.deviceId === client.deviceId);
+        if (!canKill) return;
+        client.termIds.delete(termId);
+        if (owned?.cleanupTimer) {
+          clearTimeout(owned.cleanupTimer);
+        }
+        terminalOwnership.delete(termId);
+        terminalManager.killSession(termId);
       }
     });
 
     ws.on('close', () => {
       if (client.authTimer) clearTimeout(client.authTimer);
-      cleanupClientTerminals();
+      scheduleClientTerminalsCleanup();
       clients.delete(client);
     });
 
     ws.on('error', () => {
       if (client.authTimer) clearTimeout(client.authTimer);
-      cleanupClientTerminals();
+      scheduleClientTerminalsCleanup();
       clients.delete(client);
     });
   });
@@ -818,6 +982,71 @@ export function createBridgeApp({
     res.status(201).json({ session: result.session });
   });
 
+  function mergeCliTranscriptAndSessionEvents(transcriptEvents, sessionEvents) {
+    const tail = transcriptEvents.slice(-30);
+    const existingIds = new Set(tail.map((e) => e?.id).filter(Boolean));
+    const existingToolKeys = new Set(
+      tail
+        .filter((e) => e?.kind === 'tool_call' || e?.kind === 'tool_result')
+        .map((e) => `${e.kind}:${e.toolCallId || e.id}`),
+    );
+    const recentUserTexts = new Set(
+      tail
+        .filter((e) => e?.kind === 'user_message' && typeof e.text === 'string')
+        .map((e) => e.text.trim())
+        .filter(Boolean),
+    );
+    const recentAssistantTexts = new Set(
+      tail
+        .filter((e) => e?.kind === 'assistant_message' && typeof e.text === 'string')
+        .map((e) => e.text.trim())
+        .filter(Boolean),
+    );
+    const completedRunIds = new Set(
+      [...transcriptEvents, ...sessionEvents]
+        .filter((e) => e?.kind === 'assistant_message' && e.runId)
+        .map((e) => e.runId),
+    );
+
+    const isOverlap = (e) => {
+      if (!e || typeof e !== 'object') return false;
+      if (e.id && existingIds.has(e.id)) return true;
+      if (
+        (e.kind === 'tool_call' || e.kind === 'tool_result') &&
+        existingToolKeys.has(`${e.kind}:${e.toolCallId || e.id}`)
+      ) {
+        return true;
+      }
+      if (e.kind === 'user_message' && typeof e.text === 'string') {
+        const trimmed = e.text.trim();
+        if (trimmed && recentUserTexts.has(trimmed)) return true;
+      }
+      if (e.kind === 'assistant_message' && typeof e.text === 'string') {
+        const trimmed = e.text.trim();
+        if (trimmed && recentAssistantTexts.has(trimmed)) return true;
+      }
+      return false;
+    };
+
+    let lastOverlapIdx = -1;
+    for (let i = 0; i < sessionEvents.length; i += 1) {
+      if (isOverlap(sessionEvents[i])) {
+        lastOverlapIdx = i;
+      }
+    }
+
+    const tailExtras = [];
+    for (let i = lastOverlapIdx + 1; i < sessionEvents.length; i += 1) {
+      const e = sessionEvents[i];
+      if (!e || typeof e !== 'object') continue;
+      if (e.kind === 'init' || e.kind === 'done') continue;
+      if (e.kind === 'text_delta' && e.runId && completedRunIds.has(e.runId)) continue;
+      if (isOverlap(e)) continue;
+      tailExtras.push(e);
+    }
+    return [...transcriptEvents, ...tailExtras];
+  }
+
   app.get('/api/sessions/:id', requireAuth, (req, res) => {
     const data = sessionStore.get(req.params.id);
     if (!data) {
@@ -825,18 +1054,22 @@ export function createBridgeApp({
       return;
     }
     const refConvId = data.session?.sourceConversationId || data.session?.agyConversationId;
-    if (
-      refConvId &&
-      isValidConversationId(refConvId) &&
-      (data.events.length === 0 ||
-        (data.session?.sourceConversationId &&
-          data.session.sourceConversationId !== data.session.agyConversationId))
-    ) {
+    if (refConvId && isValidConversationId(refConvId)) {
       const transcript = effectiveBrainChats.getChatTranscript(refConvId, {
         sessionStore: null,
       });
       if (transcript && Array.isArray(transcript.events) && transcript.events.length > 0) {
-        const merged = [...transcript.events, ...data.events];
+        let merged;
+        if (data.events.length === 0) {
+          merged = transcript.events;
+        } else if (
+          data.session?.sourceConversationId &&
+          data.session.sourceConversationId !== data.session.agyConversationId
+        ) {
+          merged = [...transcript.events, ...data.events];
+        } else {
+          merged = mergeCliTranscriptAndSessionEvents(transcript.events, data.events);
+        }
         res.json({
           session: data.session,
           events: merged,
@@ -1771,15 +2004,49 @@ export function createBridgeApp({
 
   async function stop() {
     scheduler.stop();
+    clearAllTerminalGraceTimers();
     terminalManager.killAll();
     hostControl.stop();
-    disconnectAllWs('Server shutting down');
-    for (const client of clients) {
-      try {
-        client.ws.terminate();
-      } catch {
-        // Ignore.
-      }
+    closeAllWsGracefully('Server shutting down');
+    if (clients.size > 0) {
+      await new Promise((resolve) => {
+        let done = false;
+        const hasOpenClients = () =>
+          Array.from(clients).some((c) => c.ws.readyState !== WebSocket.CLOSED);
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(forceTimer);
+          clearInterval(pollTimer);
+          resolve();
+        };
+        if (!hasOpenClients()) {
+          finish();
+          return;
+        }
+        for (const client of clients) {
+          client.ws.once('close', () => {
+            if (!hasOpenClients()) finish();
+          });
+        }
+        const pollTimer = setInterval(() => {
+          if (!hasOpenClients()) finish();
+        }, 20);
+        pollTimer.unref?.();
+        const forceTimer = setTimeout(() => {
+          for (const client of clients) {
+            try {
+              if (client.ws.readyState !== WebSocket.CLOSED) {
+                client.ws.terminate();
+              }
+            } catch {
+              // Ignore.
+            }
+          }
+          finish();
+        }, 300);
+        forceTimer.unref?.();
+      });
     }
     await new Promise((resolve) => wss.close(() => resolve()));
     if (server.listening) {
@@ -1795,6 +2062,7 @@ export function createBridgeApp({
     stop,
     getPort,
     disconnectAllWs,
+    closeAllWsGracefully,
     broadcastSessionUpdated,
     subscribeEvents,
     createSession,

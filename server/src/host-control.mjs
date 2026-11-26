@@ -11,6 +11,23 @@ const execFileAsync = promisify(execFile);
 const MAX_LOG_ENTRIES = 300;
 const TASK_NAME = 'AntigravityPocketHost';
 const VALID_POWER_ACTIONS = new Set(['lock', 'sleep', 'restart', 'restart_bridge']);
+const HEALTH_CACHE_TTL_MS = 3000;
+const SYSTEM_PROCESS_NAMES = new Set([
+  'svchost',
+  'system',
+  'lsass',
+  'wininit',
+  'services',
+  'wmiprvse',
+  'searchhost',
+  'msmpeng',
+  'spoolsv',
+  'idle',
+  'registry',
+  'smss',
+  'csrss',
+]);
+const INTERNAL_WINDOWS_PORTS = new Set([5040, 5357, 7680]);
 
 function makeHttpError(status, message) {
   const err = new Error(message);
@@ -76,6 +93,8 @@ export function createHostControl({
   let keepAwakeChild = null;
   let mockAutostartInstalled = false;
   let apkHashCache = { path: null, mtimeMs: -1, size: -1, sha256: null };
+  let healthCache = null; // { expiresAt, value }
+  let healthInFlight = null;
 
   function pushLog(level = 'info', message = '') {
     const entry = {
@@ -264,7 +283,13 @@ export function createHostControl({
           port: Number(item.port),
           pid: Number(item.pid || 0),
           name: String(item.name || ''),
-        }));
+        }))
+        .filter((item) => {
+          if (INTERNAL_WINDOWS_PORTS.has(item.port)) return false;
+          const lowerName = item.name.trim().toLowerCase();
+          if (lowerName && SYSTEM_PROCESS_NAMES.has(lowerName)) return false;
+          return true;
+        });
     } catch {
       return [];
     }
@@ -293,6 +318,7 @@ export function createHostControl({
   }
 
   async function setAutostart(enabled) {
+    healthCache = null;
     const next = Boolean(enabled);
     if (effectiveMockMode) {
       mockAutostartInstalled = next;
@@ -332,6 +358,7 @@ export function createHostControl({
   }
 
   function setKeepAwake(enabled) {
+    healthCache = null;
     const next = Boolean(enabled);
     if (!next) {
       stopKeepAwakeChild();
@@ -424,7 +451,7 @@ export function createHostControl({
     return { ok: true, action, simulated: false };
   }
 
-  async function getHealth() {
+  async function computeHealth() {
     const [cpuPercent, battery, disks, listeningPorts, autostart] = await Promise.all([
       sampleCpuPercent(),
       probeBattery(),
@@ -456,9 +483,33 @@ export function createHostControl({
     };
   }
 
+  async function getHealth() {
+    const now = Date.now();
+    if (healthCache && now < healthCache.expiresAt) {
+      return healthCache.value;
+    }
+    if (healthInFlight) {
+      return healthInFlight;
+    }
+    const promise = computeHealth()
+      .then((snapshot) => {
+        healthCache = { expiresAt: Date.now() + HEALTH_CACHE_TTL_MS, value: snapshot };
+        return snapshot;
+      })
+      .finally(() => {
+        if (healthInFlight === promise) {
+          healthInFlight = null;
+        }
+      });
+    healthInFlight = promise;
+    return promise;
+  }
+
   function stop() {
     stopKeepAwakeChild();
     keepAwake = false;
+    healthCache = null;
+    healthInFlight = null;
   }
 
   return {

@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { isMockMode, resolveAgyBinary, sanitizeAgyModel } from './config.mjs';
 
 export function buildAgyArgs({ prompt, agyConversationId, model, autoApprove = false }) {
@@ -455,6 +456,8 @@ export function startAgyRun({
     return { runId, abort: async () => {}, done };
   }
 
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
   let stdoutBuf = '';
   let stderrBuf = '';
 
@@ -480,7 +483,7 @@ export function startAgyRun({
   }
 
   child.stdout?.on('data', (chunk) => {
-    stdoutBuf += chunk.toString('utf8');
+    stdoutBuf += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
     const lines = stdoutBuf.split(/\r?\n/);
     stdoutBuf = lines.pop() ?? '';
     for (const line of lines) {
@@ -489,7 +492,7 @@ export function startAgyRun({
   });
 
   child.stderr?.on('data', (chunk) => {
-    stderrBuf += chunk.toString('utf8');
+    stderrBuf += typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
     const lines = stderrBuf.split(/\r?\n/);
     stderrBuf = lines.pop() ?? '';
     for (const line of lines) {
@@ -508,6 +511,8 @@ export function startAgyRun({
   });
 
   child.on('close', (code) => {
+    stdoutBuf += stdoutDecoder.end();
+    stderrBuf += stderrDecoder.end();
     if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
     if (stderrBuf.trim()) handleStderrLine(stderrBuf);
 

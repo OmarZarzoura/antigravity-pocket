@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { resolveCloudflaredBinary, resolveDataDir } from './config.mjs';
 import { killProcessTree } from './agy-runner.mjs';
 
@@ -170,9 +171,10 @@ export function createTunnelManager({ bridgePort, dataDir, onStateChange } = {})
 
   function attachStream(stream) {
     if (!stream) return;
+    const decoder = new StringDecoder('utf8');
     let buf = '';
     stream.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += typeof chunk === 'string' ? chunk : decoder.write(chunk);
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? '';
       for (const line of lines) {
@@ -180,6 +182,7 @@ export function createTunnelManager({ bridgePort, dataDir, onStateChange } = {})
       }
     });
     stream.on('end', () => {
+      buf += decoder.end();
       if (buf.trim()) processOutputLine(buf);
     });
   }

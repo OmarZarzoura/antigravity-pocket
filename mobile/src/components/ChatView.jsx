@@ -24,6 +24,7 @@ import {
 import StatusBar from './StatusBar.jsx';
 import MarkdownView from './MarkdownView.jsx';
 import ToolCard from './ToolCard.jsx';
+import { nativeVoiceInput } from '../utils/native.js';
 
 const SLASH_COMMANDS = [
   { cmd: '/plan', desc: 'Plan complex tasks step by step' },
@@ -157,17 +158,35 @@ function buildTimelineItems(events) {
     if (type === 'assistant_message' || ev.role === 'assistant') {
       const chunk = String(text || '');
       if (!chunk) continue;
-      const last = items[items.length - 1];
-      if (last && last.kind === 'assistant' && (!ev.runId || last.runId === ev.runId)) {
-        last.text = chunk;
+      if (ev.runId) {
+        let removed = false;
+        for (let j = items.length - 1; j >= 0; j -= 1) {
+          if (items[j].kind === 'assistant' && items[j].runId === ev.runId) {
+            items.splice(j, 1);
+            removed = true;
+          }
+        }
+        if (removed) {
+          toolIndexById.clear();
+          for (let k = 0; k < items.length; k += 1) {
+            if (items[k].kind === 'tool') {
+              const cid = items[k].call?.toolCallId || items[k].call?.callId || items[k].call?.id;
+              if (cid) toolIndexById.set(cid, k);
+            }
+          }
+        }
       } else {
-        items.push({
-          id: ev.id || `asst-${i}`,
-          kind: 'assistant',
-          runId: ev.runId || null,
-          text: chunk,
-        });
+        const last = items[items.length - 1];
+        if (last && last.kind === 'assistant' && !last.runId) {
+          items.pop();
+        }
       }
+      items.push({
+        id: ev.id || `asst-${i}`,
+        kind: 'assistant',
+        runId: ev.runId || null,
+        text: chunk,
+      });
       continue;
     }
 
@@ -223,6 +242,7 @@ export default function ChatView({
   wsState,
   sentry,
   selectedWorkspace,
+  workspaces = [],
   availableModels = [],
   macros = [],
   approvals = [],
@@ -230,6 +250,8 @@ export default function ChatView({
   onDecideApproval,
   onOpenMenu,
   onRefreshChat,
+  onSelectWorkspace,
+  onOpenCodeFile,
   onSendPrompt,
   onStopSession,
   onCreateSession,
@@ -244,6 +266,13 @@ export default function ChatView({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const [nearBottom, setNearBottom] = useState(true);
+  const nearBottomRef = useRef(true);
+  const skipDraftSaveRef = useRef(false);
+
+  function updateNearBottom(val) {
+    nearBottomRef.current = val;
+    setNearBottom(val);
+  }
 
   // Voice dictation
   const [listening, setListening] = useState(false);
@@ -308,19 +337,59 @@ export default function ChatView({
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setNearBottom(distance < 96);
+    updateNearBottom(distance < 96);
   }
 
+  const lastTimelineItem = timeline[timeline.length - 1];
+  const scrollSig = `${timeline.length}:${events?.length || 0}:${lastTimelineItem?.id || ''}:${lastTimelineItem?.text?.length || 0}:${lastTimelineItem?.result ? 1 : 0}:${isRunning ? 1 : 0}`;
+
   useEffect(() => {
-    if (nearBottom) {
+    if (nearBottomRef.current) {
       scrollToBottom('auto');
     }
-  }, [timeline.length, events?.length, chatKey, nearBottom]);
+  }, [scrollSig, chatKey]);
 
   useEffect(() => {
     setSendError('');
     setAttachments([]);
+    setModelOverride('');
+    setSlashQuery(null);
+    setAtQuery(null);
+    updateNearBottom(true);
+    skipDraftSaveRef.current = true;
+    if (!chatKey) {
+      setPrompt('');
+      return;
+    }
+    try {
+      const saved = localStorage.getItem(`agp_draft_${chatKey}`) || '';
+      setPrompt(saved);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          autoResizeTextarea(textareaRef.current);
+        }
+      });
+    } catch {
+      setPrompt('');
+    }
   }, [chatKey]);
+
+  useEffect(() => {
+    if (skipDraftSaveRef.current) {
+      skipDraftSaveRef.current = false;
+      return;
+    }
+    if (!chatKey) return;
+    try {
+      if (prompt.trim()) {
+        localStorage.setItem(`agp_draft_${chatKey}`, prompt);
+      } else {
+        localStorage.removeItem(`agp_draft_${chatKey}`);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [prompt, chatKey]);
 
   useEffect(() => {
     return () => {
@@ -329,6 +398,11 @@ export default function ChatView({
       } catch {
         // Ignore cleanup errors.
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
       if (artifactImageUrl) {
         URL.revokeObjectURL(artifactImageUrl);
       }
@@ -398,13 +472,8 @@ export default function ChatView({
     });
   }
 
-  function toggleVoice() {
+  async function toggleVoice() {
     setSendError('');
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setSendError('Voice dictation is not supported in this WebView/browser.');
-      return;
-    }
     if (listening) {
       try {
         recognitionRef.current?.stop();
@@ -412,6 +481,41 @@ export default function ChatView({
         // Ignore
       }
       setListening(false);
+      return;
+    }
+
+    try {
+      const res = await nativeVoiceInput({
+        prompt: 'Speak prompt for Antigravity',
+        language: 'en-US',
+      });
+      if (res?.ok && res?.text) {
+        const spoken = String(res.text).trim();
+        if (spoken) {
+          setPrompt((prev) => {
+            const next = prev ? `${prev.trimEnd()} ${spoken}` : spoken;
+            updateAutocomplete(next);
+            requestAnimationFrame(() => {
+              if (textareaRef.current) autoResizeTextarea(textareaRef.current);
+            });
+            return next;
+          });
+        }
+        return;
+      }
+      if (res && res.unsupported !== true) {
+        if (!res.canceled && res.error) {
+          setSendError(res.error);
+        }
+        return;
+      }
+    } catch {
+      // Fall back to Web Speech API
+    }
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setSendError('Voice dictation is not supported in this WebView/browser.');
       return;
     }
     try {
@@ -425,8 +529,14 @@ export default function ChatView({
           .join(' ')
           .trim();
         if (transcript) {
-          const next = prompt ? `${prompt.trimEnd()} ${transcript}` : transcript;
-          handlePromptChange(next);
+          setPrompt((prev) => {
+            const next = prev ? `${prev.trimEnd()} ${transcript}` : transcript;
+            updateAutocomplete(next);
+            requestAnimationFrame(() => {
+              if (textareaRef.current) autoResizeTextarea(textareaRef.current);
+            });
+            return next;
+          });
         }
       };
       rec.onerror = (ev) => {
@@ -555,6 +665,8 @@ export default function ChatView({
 
     setSending(true);
     setSendError('');
+    updateNearBottom(true);
+    requestAnimationFrame(() => scrollToBottom('auto'));
     try {
       await onSendPrompt(currentChat, {
         prompt: finalPrompt,
@@ -562,6 +674,13 @@ export default function ChatView({
         autoApprove,
       });
       setPrompt('');
+      if (chatKey) {
+        try {
+          localStorage.removeItem(`agp_draft_${chatKey}`);
+        } catch {
+          // Ignore
+        }
+      }
       setAttachments([]);
       setSlashQuery(null);
       setAtQuery(null);
@@ -569,7 +688,7 @@ export default function ChatView({
       if (textareaRef.current) {
         textareaRef.current.style.height = '44px';
       }
-      setNearBottom(true);
+      updateNearBottom(true);
       requestAnimationFrame(() => scrollToBottom('smooth'));
     } catch (err) {
       setSendError(err?.message || 'Failed to send prompt.');
@@ -579,7 +698,7 @@ export default function ChatView({
   }
 
   async function handleStop() {
-    const sid = currentChat?.sessionId || currentChat?.id;
+    const sid = currentChat?.sessionId;
     if (!sid) return;
     setSendError('');
     try {
@@ -605,7 +724,9 @@ export default function ChatView({
         sessionStatus={currentChat?.status}
         sentry={sentry}
         source={currentChat?.source}
-        onRefreshChat={isLaptopChat ? onRefreshChat : undefined}
+        costUsd={currentChat?.costUsd ?? sentry?.costUsd}
+        ctxPercent={currentChat?.ctxPercent ?? sentry?.ctxPercent}
+        onRefreshChat={currentChat ? onRefreshChat : undefined}
         refreshingChat={refreshingChat}
         onOpenMenu={onOpenMenu}
       />
@@ -718,7 +839,18 @@ export default function ChatView({
                 );
               }
               if (item.kind === 'tool') {
-                return <ToolCard key={item.id} call={item.call} result={item.result} />;
+                return (
+                  <ToolCard
+                    key={item.id}
+                    call={item.call}
+                    result={item.result}
+                    onOpenFile={
+                      onOpenCodeFile && activeWorkspace
+                        ? (filePath) => onOpenCodeFile(filePath, activeWorkspace)
+                        : undefined
+                    }
+                  />
+                );
               }
               if (item.kind === 'assistant') {
                 return (
@@ -759,7 +891,7 @@ export default function ChatView({
           type="button"
           className="scroll-bottom-fab"
           onClick={() => {
-            setNearBottom(true);
+            updateNearBottom(true);
             scrollToBottom('smooth');
           }}
           aria-label="Scroll to latest message"
@@ -776,6 +908,28 @@ export default function ChatView({
                 Laptop chat — replying attaches &amp; resumes via{' '}
                 <code>agy --conversation</code>
               </span>
+              {!currentChat.workspacePath && workspaces.length > 0 && (
+                <select
+                  className="input input-xs laptop-ws-select"
+                  value={selectedWorkspace || ''}
+                  onChange={(e) => onSelectWorkspace?.(e.target.value)}
+                  aria-label="Workspace to attach laptop chat into"
+                >
+                  <option value="">Select workspace...</option>
+                  {workspaces.map((ws) => {
+                    const wsPath = typeof ws === 'string' ? ws : ws?.path;
+                    const wsLabel =
+                      typeof ws === 'string'
+                        ? ws.split(/[/\\]/).filter(Boolean).pop() || ws
+                        : ws?.name || ws?.path;
+                    return (
+                      <option key={wsPath} value={wsPath}>
+                        {wsLabel}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
             </div>
           )}
 
@@ -984,7 +1138,11 @@ export default function ChatView({
               onClick={() => fileInputRef.current?.click()}
               disabled={isRunning || uploading || !activeWorkspace}
               aria-label="Attach image or file"
-              title="Attach image or file"
+              title={
+                !activeWorkspace
+                  ? 'Select a workspace to attach files'
+                  : 'Attach image or file'
+              }
             >
               <Paperclip size={18} />
             </button>
@@ -1006,7 +1164,9 @@ export default function ChatView({
               className="composer-input"
               placeholder={
                 isRunning
-                  ? 'Agent is running... tap Stop to abort'
+                  ? currentChat?.sessionId
+                    ? 'Agent is running... tap Stop to abort'
+                    : 'Running on laptop...'
                   : 'Ask Antigravity (/cmd, @file, voice, attach)...'
               }
               value={prompt}
@@ -1016,14 +1176,20 @@ export default function ChatView({
             />
 
             {isRunning ? (
-              <button
-                type="button"
-                className="send-btn send-btn-stop"
-                onClick={handleStop}
-                aria-label="Stop running prompt"
-              >
-                <Square size={18} fill="currentColor" />
-              </button>
+              currentChat?.sessionId ? (
+                <button
+                  type="button"
+                  className="send-btn send-btn-stop"
+                  onClick={handleStop}
+                  aria-label="Stop running prompt"
+                >
+                  <Square size={18} fill="currentColor" />
+                </button>
+              ) : (
+                <span className="running-pill on-laptop-badge" title="Running on laptop">
+                  On laptop
+                </span>
+              )
             ) : (
               <button
                 type="submit"

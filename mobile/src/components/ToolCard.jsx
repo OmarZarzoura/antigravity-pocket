@@ -6,6 +6,7 @@ import {
   Loader2,
   ChevronDown,
   ChevronRight,
+  Code2,
 } from 'lucide-react';
 
 function formatValue(val) {
@@ -39,13 +40,35 @@ function summarizeArgs(args) {
   return String(args);
 }
 
-export default function ToolCard({ call, result }) {
+function extractToolFilePath(args) {
+  if (!args || typeof args !== 'object') return '';
+  const candidate =
+    args?.Path ||
+    args?.path ||
+    args?.filePath ||
+    args?.TargetFile ||
+    args?.AbsolutePath ||
+    args?.relPath ||
+    args?.ScriptPath;
+  if (typeof candidate !== 'string') return '';
+  const trimmed = candidate.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return '';
+  if (/[\r\n]/.test(trimmed) || trimmed.includes('&&') || trimmed.includes('||')) return '';
+  if (!trimmed.includes('/') && !trimmed.includes('\\') && !/\.[a-zA-Z0-9_-]{1,10}$/.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+export default function ToolCard({ call, result, onOpenFile }) {
   const [expanded, setExpanded] = useState(false);
 
   const toolName =
     call?.toolName || call?.name || result?.toolName || result?.name || 'Tool';
   const args = call?.toolArgs ?? call?.args ?? call?.input ?? call?.arguments;
   const argsPreview = summarizeArgs(args);
+  const filePath = extractToolFilePath(args);
 
   const isError = Boolean(result?.isError || result?.error || call?.isError);
   const isDone = Boolean(result);
@@ -91,6 +114,18 @@ export default function ToolCard({ call, result }) {
 
       {expanded && (
         <div className="tool-card-body">
+          {filePath && typeof onOpenFile === 'function' && (
+            <div className="tool-open-file-row">
+              <button
+                type="button"
+                className="tool-open-file-btn"
+                onClick={() => onOpenFile(filePath)}
+              >
+                <Code2 size={13} />
+                <span>Open in Code</span>
+              </button>
+            </div>
+          )}
           {argsText && (
             <div className="tool-section">
               <div className="tool-section-label">Arguments</div>

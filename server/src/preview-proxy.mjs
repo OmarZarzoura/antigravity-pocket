@@ -135,7 +135,15 @@ export function createPreviewProxy({ getBlockedPorts } = {}) {
     let setPreviewCookieHeader = null;
     if (queryToken && verifyToken(queryToken, port)) {
       const maxAgeSec = Math.floor(TOKEN_TTL_MS / 1000);
-      setPreviewCookieHeader = `${cookieName}=${encodeURIComponent(queryToken)}; Path=/preview/${port}; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
+      const isHttps = Boolean(
+        req.secure ||
+          String(req.headers['x-forwarded-proto'] || '')
+            .split(',')[0]
+            .trim()
+            .toLowerCase() === 'https',
+      );
+      const sameSitePart = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+      setPreviewCookieHeader = `${cookieName}=${encodeURIComponent(queryToken)}; Path=/preview/${port}; HttpOnly; ${sameSitePart}; Max-Age=${maxAgeSec}`;
     } else if (!cookieToken || !verifyToken(cookieToken, port)) {
       res.status(401).json({ error: 'Invalid or missing preview token' });
       return;

@@ -13,6 +13,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(PocketBiometricPlugin.class);
+        registerPlugin(PocketNativePlugin.class);
         super.onCreate(savedInstanceState);
         handleLaunchIntent(getIntent());
     }
@@ -33,11 +34,10 @@ public class MainActivity extends BridgeActivity {
         if (tab == null || tab.trim().isEmpty()) {
             return;
         }
+        tab = tab.trim();
 
-        String subTab = intent.getStringExtra("pocket_subtab");
-        if (subTab == null) {
-            subTab = "";
-        }
+        String rawSubTab = intent.getStringExtra("pocket_subtab");
+        String subTab = rawSubTab != null ? rawSubTab.trim() : "";
 
         intent.removeExtra("pocket_tab");
         intent.removeExtra("pocket_subtab");
@@ -51,7 +51,8 @@ public class MainActivity extends BridgeActivity {
             + "})();";
 
         dispatchLaunchJs(js, 150L);
-        dispatchLaunchJs(js, 1200L);
+        dispatchLaunchJs(js, 600L);
+        dispatchLaunchJs(js, 1600L);
     }
 
     private void dispatchLaunchJs(final String js, long delayMs) {

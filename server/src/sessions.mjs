@@ -4,6 +4,11 @@ import { readJsonSafe, resolveDataDir, writeJsonAtomic } from './config.mjs';
 
 export const MAX_EVENTS_PER_SESSION = 1000;
 
+function compactRunDeltas(events, runId) {
+  if (!Array.isArray(events) || !runId) return events || [];
+  return events.filter((e) => !(e && e.kind === 'text_delta' && e.runId === runId));
+}
+
 export function createSessionStore(overrideDir) {
   const dataDir = resolveDataDir(overrideDir);
   const sessionsPath = join(dataDir, 'sessions.json');
@@ -18,12 +23,36 @@ export function createSessionStore(overrideDir) {
     }
 
     // Any session left marked 'running' from an unclean shutdown has no active process anymore.
+    // Also prune stale text_delta events for completed runs and backfill missing event IDs.
     let changed = false;
     for (const entry of Object.values(raw.sessions)) {
       if (entry?.summary?.status === 'running') {
         entry.summary.status = 'idle';
         entry.summary.updatedAt = new Date().toISOString();
         changed = true;
+      }
+      if (Array.isArray(entry?.events) && entry.events.length > 0) {
+        const completedRunIds = new Set(
+          entry.events
+            .filter((e) => e && e.kind === 'assistant_message' && e.runId)
+            .map((e) => e.runId),
+        );
+        if (completedRunIds.size > 0) {
+          const filtered = entry.events.filter(
+            (e) => !(e && e.kind === 'text_delta' && e.runId && completedRunIds.has(e.runId)),
+          );
+          if (filtered.length !== entry.events.length) {
+            entry.events = filtered;
+            changed = true;
+          }
+        }
+        for (let idx = 0; idx < entry.events.length; idx += 1) {
+          const ev = entry.events[idx];
+          if (ev && typeof ev === 'object' && !ev.id) {
+            ev.id = `evt-legacy-${idx}`;
+            changed = true;
+          }
+        }
       }
     }
     if (changed) {
@@ -155,8 +184,12 @@ export function createSessionStore(overrideDir) {
 
     const normalized = {
       ...event,
+      id: event.id || `evt-${crypto.randomUUID().slice(0, 12)}`,
       ts: event.ts || new Date().toISOString(),
     };
+    if (normalized.kind === 'assistant_message' && normalized.runId) {
+      entry.events = compactRunDeltas(entry.events, normalized.runId);
+    }
     entry.events.push(normalized);
     if (entry.events.length > MAX_EVENTS_PER_SESSION) {
       entry.events.splice(0, entry.events.length - MAX_EVENTS_PER_SESSION);

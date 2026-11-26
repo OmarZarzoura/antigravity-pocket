@@ -52,6 +52,8 @@ export default function PairScreen({
   const streamRef = useRef(null);
   const rafRef = useRef(null);
   const fileInputRef = useRef(null);
+  const scanCancelledRef = useRef(false);
+  const scanSessionRef = useRef(0);
 
   useEffect(() => {
     if (initialError) setError(initialError);
@@ -66,6 +68,8 @@ export default function PairScreen({
   }, [lockoutSec]);
 
   function stopCamera() {
+    scanCancelledRef.current = true;
+    scanSessionRef.current += 1;
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -79,7 +83,12 @@ export default function PairScreen({
     setScanning(false);
   }
 
-  useEffect(() => () => stopCamera(), []);
+  useEffect(() => {
+    return () => {
+      scanCancelledRef.current = true;
+      stopCamera();
+    };
+  }, []);
 
   function applyPairingRaw(raw) {
     try {
@@ -105,21 +114,40 @@ export default function PairScreen({
       return;
     }
 
+    stopCamera();
+    scanCancelledRef.current = false;
+    const scanId = ++scanSessionRef.current;
+    setScanning(true);
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' } },
         audio: false,
       });
+
+      if (scanCancelledRef.current || scanSessionRef.current !== scanId) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+
       streamRef.current = stream;
-      setScanning(true);
 
       requestAnimationFrame(() => {
-        if (!videoRef.current) return;
+        if (
+          scanCancelledRef.current ||
+          scanSessionRef.current !== scanId ||
+          !videoRef.current
+        ) {
+          return;
+        }
         videoRef.current.srcObject = stream;
         videoRef.current.setAttribute('playsinline', 'true');
         videoRef.current.play().catch(() => {});
 
         const scanFrame = () => {
+          if (scanCancelledRef.current || scanSessionRef.current !== scanId) return;
           const video = videoRef.current;
           const canvas = canvasRef.current;
           if (!video || !canvas || !streamRef.current) return;
@@ -145,6 +173,7 @@ export default function PairScreen({
         rafRef.current = requestAnimationFrame(scanFrame);
       });
     } catch (err) {
+      if (scanCancelledRef.current || scanSessionRef.current !== scanId) return;
       stopCamera();
       setError(
         err?.name === 'NotAllowedError'

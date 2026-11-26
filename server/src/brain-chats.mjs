@@ -246,6 +246,37 @@ function cleanSessionEvents(events) {
   );
 }
 
+function extractInFlightEvents(sessionEvents) {
+  if (!Array.isArray(sessionEvents) || sessionEvents.length === 0) return [];
+  let latestRunId = null;
+  for (let i = sessionEvents.length - 1; i >= 0; i -= 1) {
+    if (sessionEvents[i]?.runId) {
+      latestRunId = sessionEvents[i].runId;
+      break;
+    }
+  }
+
+  let slice;
+  if (latestRunId) {
+    slice = sessionEvents.filter((e) => e && e.runId === latestRunId);
+  } else {
+    let lastUserIdx = 0;
+    for (let i = sessionEvents.length - 1; i >= 0; i -= 1) {
+      if (sessionEvents[i]?.kind === 'user_message') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    slice = sessionEvents.slice(lastUserIdx);
+  }
+
+  const hasAssistantMsg = slice.some((e) => e?.kind === 'assistant_message');
+  if (hasAssistantMsg) {
+    return cleanSessionEvents(slice);
+  }
+  return slice.filter((e) => e && typeof e === 'object' && e.kind !== 'init' && e.kind !== 'done');
+}
+
 export function createBrainChats({ brainDirs, mukaDataDir } = {}) {
   const summaryCache = new Map();
 
@@ -359,10 +390,13 @@ export function createBrainChats({ brainDirs, mukaDataDir } = {}) {
         const headSteps = parseJsonLines(headRaw);
         title = extractTitleFromSteps(headSteps);
 
-        const tailLen = Math.min(TAIL_SCAN_BYTES, st.size);
-        let tailRaw = readRangeUtf8(transcriptPath, st.size - tailLen, tailLen);
-        const firstNl = tailRaw.indexOf('\n');
-        if (firstNl >= 0) tailRaw = tailRaw.slice(firstNl + 1);
+        const tailStart = Math.max(HEAD_SCAN_BYTES, st.size - TAIL_SCAN_BYTES);
+        const tailLen = st.size - tailStart;
+        let tailRaw = tailLen > 0 ? readRangeUtf8(transcriptPath, tailStart, tailLen) : '';
+        if (tailStart > HEAD_SCAN_BYTES) {
+          const firstNl = tailRaw.indexOf('\n');
+          if (firstNl >= 0) tailRaw = tailRaw.slice(firstNl + 1);
+        }
         const tailSteps = parseJsonLines(tailRaw);
         preview = extractPreviewFromSteps(tailSteps);
         messageCount = countMessagesInSteps(headSteps) + countMessagesInSteps(tailSteps);
@@ -673,6 +707,49 @@ export function createBrainChats({ brainDirs, mukaDataDir } = {}) {
         linkedSummary?.agyConversationId !== conversationId)
     ) {
       allEvents = [...allEvents, ...cleanSessionEvents(linkedSessionData.events)];
+    } else if (
+      brainEntry &&
+      brainEntry.source === 'cli' &&
+      linkedSessionData?.session?.status === 'running' &&
+      linkedSessionData?.events?.length
+    ) {
+      const inFlight = extractInFlightEvents(linkedSessionData.events);
+      if (inFlight.length > 0) {
+        const tail = allEvents.slice(-30);
+        const existingIds = new Set(tail.map((e) => e?.id).filter(Boolean));
+        const existingToolIds = new Set(
+          tail
+            .filter((e) => e?.kind === 'tool_call' || e?.kind === 'tool_result')
+            .map((e) => `${e.kind}:${e.toolCallId || e.id}`),
+        );
+        let lastTranscriptUserText = '';
+        for (let i = tail.length - 1; i >= 0; i -= 1) {
+          if (tail[i]?.kind === 'user_message' && tail[i].text) {
+            lastTranscriptUserText = String(tail[i].text).trim();
+            break;
+          }
+        }
+        const toAppend = inFlight.filter((e) => {
+          if (e.id && existingIds.has(e.id)) return false;
+          if (
+            (e.kind === 'tool_call' || e.kind === 'tool_result') &&
+            existingToolIds.has(`${e.kind}:${e.toolCallId || e.id}`)
+          ) {
+            return false;
+          }
+          if (
+            e.kind === 'user_message' &&
+            lastTranscriptUserText &&
+            String(e.text || '').trim() === lastTranscriptUserText
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (toAppend.length > 0) {
+          allEvents = [...allEvents, ...toAppend];
+        }
+      }
     }
 
     const limit = Math.max(1, Number(maxEvents) || 400);

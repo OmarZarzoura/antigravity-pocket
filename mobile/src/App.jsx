@@ -24,7 +24,29 @@ import {
   isBiometricAvailable,
   isBiometricEnabled,
 } from './utils/biometric.js';
+import { nativeShowNotification } from './utils/native.js';
 import { Bell, Loader2, X } from 'lucide-react';
+
+function mergeFetchedEvents(prevEvents, fetchedEvents) {
+  const next = Array.isArray(fetchedEvents) ? fetchedEvents : [];
+  if (!Array.isArray(prevEvents) || prevEvents.length === 0) return next;
+  const recentFetchedUserTexts = new Set(
+    next
+      .filter((ev) => {
+        const k = ev?.kind || ev?.type;
+        return k === 'user_message' || k === 'user' || ev?.role === 'user';
+      })
+      .slice(-6)
+      .map((ev) => String(ev?.text ?? ev?.content ?? '').trim())
+      .filter(Boolean),
+  );
+  const pendingOptimistic = prevEvents.filter((ev) => {
+    if (!ev?._optimistic) return false;
+    const txt = String(ev?.text ?? ev?.content ?? '').trim();
+    return Boolean(txt) && !recentFetchedUserTexts.has(txt);
+  });
+  return pendingOptimistic.length > 0 ? [...next, ...pendingOptimistic] : next;
+}
 
 export default function App() {
   useCapacitorStatusBar();
@@ -75,9 +97,12 @@ export default function App() {
   const [approvals, setApprovals] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [terminalLogs, setTerminalLogs] = useState([]);
+  const [lastTermExit, setLastTermExit] = useState(null);
+  const [requestedFileOpen, setRequestedFileOpen] = useState(null);
   const [toast, setToast] = useState(null);
   const [elevatedToken, setElevatedToken] = useState('');
   const [elevatedExpiresAt, setElevatedExpiresAt] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [biometricReady, setBiometricReady] = useState(false);
   const [hostSubTabRequest, setHostSubTabRequest] = useState(null);
   const [pinModal, setPinModal] = useState({
@@ -93,12 +118,46 @@ export default function App() {
   const lastLaunchKeyRef = useRef('');
 
   const activeSessionIdRef = useRef('');
+  const activeChatRef = useRef(null);
+  const activeTabRef = useRef('chats');
+  const apiRef = useRef(null);
+  const lastWsEventAtRef = useRef(0);
+  const lastSendStartedAtRef = useRef(0);
+  const chatFetchSeqRef = useRef(0);
+  const skipNextTabSyncRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const syncActiveChatRef = useRef(null);
   const includeSubagentsRef = useRef(false);
   const wsClientRef = useRef(null);
+
+  const clearElevated = useCallback(() => {
+    setElevatedToken('');
+    setElevatedExpiresAt(0);
+  }, []);
+
+  const isElevatedValid = Boolean(elevatedToken && nowMs + 10_000 < elevatedExpiresAt);
+
+  useEffect(() => {
+    if (!elevatedToken || !elevatedExpiresAt) return undefined;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (currentNow + 10_000 >= elevatedExpiresAt) {
+        setElevatedToken('');
+        setElevatedExpiresAt(0);
+      }
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [elevatedToken, elevatedExpiresAt]);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   useEffect(() => {
     includeSubagentsRef.current = includeSubagents;
@@ -108,6 +167,20 @@ export default function App() {
     async (message = 'Session expired. Re-enter PIN to reconnect.') => {
       wsClientRef.current?.disconnect();
       wsClientRef.current = null;
+      activeSessionIdRef.current = '';
+      activeChatRef.current = null;
+      setElevatedToken('');
+      setElevatedExpiresAt(0);
+      setStatus(null);
+      setSentry(null);
+      setSentryControlData(null);
+      setSessions([]);
+      setChats([]);
+      setActiveChat(null);
+      setActiveSessionId('');
+      setEventsBySession({});
+      setTerminalLogs([]);
+      setLastTermExit(null);
       await clearCredentials({ keepServer: true });
       setCreds((prev) => ({ ...prev, token: '', lastSessionId: '' }));
       setPairError(message);
@@ -124,6 +197,10 @@ export default function App() {
       onUnauthorized: () => handleUnauthorized(),
     });
   }, [creds.serverUrl, creds.token, handleUnauthorized]);
+
+  useEffect(() => {
+    apiRef.current = api;
+  }, [api]);
 
   const loadChats = useCallback(async (client, includeSubs = includeSubagentsRef.current) => {
     if (!client) return;
@@ -165,34 +242,66 @@ export default function App() {
     }
   }, []);
 
-  const loadSessionDetail = useCallback(async (client, sessionId) => {
-    if (!client || !sessionId) return;
-    setLoadingSession(true);
-    try {
-      const res = await client.getSession(sessionId);
-      if (res?.session) {
-        setSessions((prev) => {
-          const exists = prev.some((s) => s.id === res.session.id);
-          return exists
-            ? prev.map((s) => (s.id === res.session.id ? res.session : s))
-            : [res.session, ...prev];
-        });
-        setActiveChat((prev) =>
-          prev && (prev.sessionId === res.session.id || prev.id === res.session.id)
-            ? { ...prev, ...res.session, sessionId: res.session.id }
-            : prev,
-        );
+  const loadSessionDetail = useCallback(
+    async (client, sessionId, { silent = false, seqId = null } = {}) => {
+      if (!client || !sessionId) return;
+      const reqId = seqId ?? ++chatFetchSeqRef.current;
+      if (silent) {
+        setRefreshingChat(true);
+      } else {
+        setLoadingSession(true);
       }
-      setEventsBySession((prev) => ({
-        ...prev,
-        [sessionId]: Array.isArray(res?.events) ? res.events : [],
-      }));
-    } catch {
-      // Ignore transient fetch errors
-    } finally {
-      setLoadingSession(false);
-    }
-  }, []);
+      try {
+        const res = await client.getSession(sessionId);
+        if (reqId !== chatFetchSeqRef.current) return;
+        if (res?.session) {
+          const protectRunning =
+            res.session.status !== 'running' &&
+            Date.now() - lastSendStartedAtRef.current < 4000 &&
+            activeSessionIdRef.current === res.session.id;
+          setSessions((prev) => {
+            const exists = prev.some((s) => s.id === res.session.id);
+            return exists
+              ? prev.map((s) =>
+                  s.id === res.session.id
+                    ? {
+                        ...res.session,
+                        status:
+                          protectRunning && s.status === 'running'
+                            ? 'running'
+                            : res.session.status,
+                      }
+                    : s,
+                )
+              : [res.session, ...prev];
+          });
+          setActiveChat((prev) => {
+            if (!prev || (prev.sessionId !== res.session.id && prev.id !== res.session.id)) {
+              return prev;
+            }
+            const nextStatus =
+              protectRunning && prev.status === 'running' ? 'running' : res.session.status;
+            return { ...prev, ...res.session, sessionId: res.session.id, status: nextStatus };
+          });
+        }
+        setEventsBySession((prev) => ({
+          ...prev,
+          [sessionId]: mergeFetchedEvents(prev[sessionId], res?.events),
+        }));
+      } catch {
+        // Ignore transient fetch errors
+      } finally {
+        if (reqId === chatFetchSeqRef.current) {
+          if (silent) {
+            setRefreshingChat(false);
+          } else {
+            setLoadingSession(false);
+          }
+        }
+      }
+    },
+    [],
+  );
 
   const fetchChatDetail = useCallback(
     async (client, chatOrId, { silent = false } = {}) => {
@@ -204,6 +313,7 @@ export default function App() {
       const fallbackSid = isObj ? chatOrId.sessionId || '' : '';
       if (!convId && !fallbackSid) return;
 
+      const reqId = ++chatFetchSeqRef.current;
       if (silent) {
         setRefreshingChat(true);
       } else {
@@ -216,11 +326,12 @@ export default function App() {
           res = await client.getChat(convId);
         } catch (err) {
           if (fallbackSid && err?.status === 404) {
-            await loadSessionDetail(client, fallbackSid);
+            await loadSessionDetail(client, fallbackSid, { silent, seqId: reqId });
             return;
           }
           throw err;
         }
+        if (reqId !== chatFetchSeqRef.current) return;
 
         const remoteChat = res?.chat || null;
         const remoteSession = res?.session || null;
@@ -249,16 +360,18 @@ export default function App() {
               : [remoteSession, ...prev];
           });
           setActiveSessionId(remoteSession.id);
+          activeSessionIdRef.current = remoteSession.id;
           setLastSessionId(remoteSession.id).catch(() => {});
           wsClientRef.current?.subscribe(remoteSession.id);
         } else {
           setActiveSessionId('');
+          activeSessionIdRef.current = '';
         }
 
         setActiveChat(merged);
         setEventsBySession((prev) => ({
           ...prev,
-          [storageKey]: Array.isArray(res?.events) ? res.events : [],
+          [storageKey]: mergeFetchedEvents(prev[storageKey] || prev[convId], res?.events),
         }));
 
         if (remoteChat) {
@@ -274,15 +387,42 @@ export default function App() {
       } catch {
         // Ignore transient fetch errors
       } finally {
-        if (silent) {
-          setRefreshingChat(false);
-        } else {
-          setLoadingSession(false);
+        if (reqId === chatFetchSeqRef.current) {
+          if (silent) {
+            setRefreshingChat(false);
+          } else {
+            setLoadingSession(false);
+          }
         }
       }
     },
     [loadSessionDetail],
   );
+
+  const syncActiveChat = useCallback(
+    async (client, { silent = true } = {}) => {
+      if (!client || syncInFlightRef.current) return;
+      const sid = activeSessionIdRef.current || activeChatRef.current?.sessionId;
+      const chat = activeChatRef.current;
+      if (!sid && !chat) return;
+
+      syncInFlightRef.current = true;
+      try {
+        if (sid) {
+          await loadSessionDetail(client, sid, { silent });
+        } else if (chat) {
+          await fetchChatDetail(client, chat, { silent });
+        }
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    },
+    [loadSessionDetail, fetchChatDetail],
+  );
+
+  useEffect(() => {
+    syncActiveChatRef.current = syncActiveChat;
+  }, [syncActiveChat]);
 
   const loadMasterControl = useCallback(async (client) => {
     if (!client) return;
@@ -310,6 +450,12 @@ export default function App() {
     } catch {
       // Ignore
     }
+    const tabTarget = notif.kind === 'approval' ? 'hub' : notif.sessionId ? 'chat' : 'hub';
+    nativeShowNotification({
+      title: notif.title || 'Antigravity Pocket',
+      body: notif.body || '',
+      tab: tabTarget,
+    }).catch(() => {});
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification(notif.title || 'Antigravity Pocket', { body: notif.body || '' });
@@ -411,26 +557,44 @@ export default function App() {
       title = 'Unlock Elevated Control',
       description = 'Enter your 6-digit PIN to unlock terminal, remote screen touch, and protected git actions for 15 minutes.',
     } = {}) => {
-      if (elevatedToken && Date.now() + 30_000 < elevatedExpiresAt) {
+      if (elevatedToken && Date.now() + 10_000 < elevatedExpiresAt) {
         return elevatedToken;
+      }
+      if (elevatedToken) {
+        clearElevated();
       }
       if (!api) return null;
       const authResult = await requestPin({ title, description, danger: false });
       if (!authResult) return null;
       if (typeof authResult === 'object' && authResult.elevatedToken) {
+        setElevatedToken(authResult.elevatedToken);
+        setElevatedExpiresAt(Date.now() + 14 * 60_000);
         return authResult.elevatedToken;
       }
       const pin = typeof authResult === 'string' ? authResult : authResult?.pin || '';
       if (!pin) return null;
-      const res = await api.elevate({ pin });
-      if (res?.elevatedToken) {
-        setElevatedToken(res.elevatedToken);
-        setElevatedExpiresAt(res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 14 * 60_000);
-        return res.elevatedToken;
+      try {
+        const res = await api.elevate({ pin });
+        if (res?.elevatedToken) {
+          const exp = res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 14 * 60_000;
+          setElevatedToken(res.elevatedToken);
+          setElevatedExpiresAt(exp);
+          setNowMs(Date.now());
+          return res.elevatedToken;
+        }
+        return null;
+      } catch (err) {
+        clearElevated();
+        showToast({
+          kind: 'error',
+          severity: 'error',
+          title: 'PIN Verification Failed',
+          body: err?.message || 'Invalid PIN.',
+        });
+        throw err;
       }
-      return null;
     },
-    [api, elevatedToken, elevatedExpiresAt, requestPin],
+    [api, elevatedToken, elevatedExpiresAt, clearElevated, requestPin, showToast],
   );
 
   const handleDecideApproval = useCallback(
@@ -502,17 +666,21 @@ export default function App() {
           if (chatsRes.counts) setChatsCounts(chatsRes.counts);
         }
 
+        const currentLaptopChat = !preferredSessionId && !activeSessionIdRef.current ? activeChatRef.current : null;
         const targetId =
           preferredSessionId && sessList.some((s) => s.id === preferredSessionId)
             ? preferredSessionId
             : activeSessionIdRef.current &&
                 sessList.some((s) => s.id === activeSessionIdRef.current)
               ? activeSessionIdRef.current
-              : sessList[0]?.id || '';
+              : currentLaptopChat?.conversationId
+                ? ''
+                : sessList[0]?.id || '';
 
         if (targetId) {
           const matchedSess = sessList.find((s) => s.id === targetId);
           setActiveSessionId(targetId);
+          activeSessionIdRef.current = targetId;
           setLastSessionId(targetId).catch(() => {});
           if (matchedSess) {
             setActiveChat((prev) =>
@@ -525,14 +693,19 @@ export default function App() {
             setActiveTab('chat');
           }
           await loadSessionDetail(client, targetId);
+        } else if (currentLaptopChat?.conversationId) {
+          setActiveSessionId('');
+          activeSessionIdRef.current = '';
+          await fetchChatDetail(client, currentLaptopChat, { silent: true });
         } else {
           setActiveSessionId('');
+          activeSessionIdRef.current = '';
         }
       } finally {
         setRefreshing(false);
       }
     },
-    [loadSessionDetail],
+    [loadSessionDetail, fetchChatDetail],
   );
 
   // Initial credential restore
@@ -550,8 +723,15 @@ export default function App() {
         });
         try {
           await refreshAll(client, saved.lastSessionId);
-        } catch {
-          // If unauthorized, handler already clears token
+        } catch (err) {
+          if (err?.status !== 401 && mounted) {
+            showToast({
+              kind: 'error',
+              severity: 'error',
+              title: 'Bridge Unreachable',
+              body: err?.message || 'Unable to connect to laptop host. Tap Host or Refresh to retry.',
+            });
+          }
         }
       }
       if (mounted) setBooting(false);
@@ -561,7 +741,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [handleUnauthorized, refreshAll, refreshBiometricState]);
+  }, [handleUnauthorized, refreshAll, refreshBiometricState, showToast]);
 
   // Listen for Android home-screen widget launch targets
   const applyLaunchTarget = useCallback((rawTarget) => {
@@ -621,6 +801,9 @@ export default function App() {
         if (activeSessionIdRef.current) {
           ws.subscribe(activeSessionIdRef.current);
         }
+        if (api) {
+          syncActiveChatRef.current?.(api, { silent: true });
+        }
       },
       onAuthError: (msg) => {
         handleUnauthorized(msg?.error || 'WebSocket authentication rejected.');
@@ -646,6 +829,20 @@ export default function App() {
               : c,
           ),
         );
+        if (
+          activeChatRef.current &&
+          (activeChatRef.current.sessionId === updated.id ||
+            activeChatRef.current.id === updated.id)
+        ) {
+          setActiveChat((prev) =>
+            prev && (prev.sessionId === updated.id || prev.id === updated.id)
+              ? { ...prev, ...updated, sessionId: updated.id }
+              : prev,
+          );
+        }
+        if (updated.id === activeSessionIdRef.current && updated.status !== 'running' && api) {
+          syncActiveChatRef.current?.(api, { silent: true });
+        }
         if (api && updated.status !== 'running') {
           api.sentryStatus().then(setSentry).catch(() => {});
         }
@@ -655,6 +852,10 @@ export default function App() {
         const ev = msg?.event;
         if (!sessionId || !ev) return;
 
+        if (sessionId === activeSessionIdRef.current) {
+          lastWsEventAtRef.current = Date.now();
+        }
+
         setEventsBySession((prev) => {
           const current = prev[sessionId] || [];
           if (ev.id && current.some((item) => item.id === ev.id)) {
@@ -662,13 +863,21 @@ export default function App() {
           }
           const evKind = ev.kind || ev.type;
           if ((evKind === 'user_message' || evKind === 'user') && current.length > 0) {
-            const last = current[current.length - 1];
-            const evText = ev.text ?? ev.content ?? '';
-            if (last?._optimistic && last.text === evText) {
-              return {
-                ...prev,
-                [sessionId]: [...current.slice(0, -1), ev],
-              };
+            const evText = String(ev.text ?? ev.content ?? '').trim();
+            const searchFloor = Math.max(0, current.length - 5);
+            for (let i = current.length - 1; i >= searchFloor; i -= 1) {
+              const candidate = current[i];
+              if (
+                candidate?._optimistic &&
+                String(candidate.text ?? '').trim() === evText
+              ) {
+                const updatedList = current.slice();
+                updatedList[i] = ev;
+                return {
+                  ...prev,
+                  [sessionId]: updatedList,
+                };
+              }
             }
           }
           return {
@@ -683,6 +892,11 @@ export default function App() {
             evKind === 'aborted' ? 'aborted' : evKind === 'error' ? 'error' : 'idle';
           setSessions((prev) =>
             prev.map((s) => (s.id === sessionId ? { ...s, status: nextStatus } : s)),
+          );
+          setActiveChat((prev) =>
+            prev && (prev.sessionId === sessionId || prev.id === sessionId)
+              ? { ...prev, status: nextStatus }
+              : prev,
           );
         }
       },
@@ -707,6 +921,7 @@ export default function App() {
         ]);
       },
       onTermExit: (msg) => {
+        setLastTermExit({ termId: msg.termId, code: msg.code ?? 0, ts: Date.now() });
         setTerminalLogs((prev) => [
           ...prev.slice(-399),
           {
@@ -738,10 +953,10 @@ export default function App() {
     }
   }, [activeSessionId]);
 
-  // Refresh SENTRY telemetry periodically when drawer is open or SENTRY tab active
+  // Refresh SENTRY telemetry periodically when drawer is open or Hub tab is active
   useEffect(() => {
     if (!api) return undefined;
-    if (activeTab === 'sentry') {
+    if (activeTab === 'hub') {
       loadSentryControl(api);
       const timer = setInterval(() => {
         loadSentryControl(api);
@@ -788,26 +1003,82 @@ export default function App() {
             model: liveSession.model || activeChat.model,
           }
         : {}),
+      sessionId: liveSession?.id || activeChat.sessionId || liveChat?.sessionId || null,
+      conversationId:
+        activeChat.conversationId ||
+        liveChat?.conversationId ||
+        liveSession?.sourceConversationId ||
+        liveSession?.agyConversationId ||
+        null,
+      status:
+        liveSession?.status ||
+        (activeChat.status === 'running'
+          ? 'running'
+          : liveChat?.status || activeChat.status || 'idle'),
     };
   }, [activeChat, activeSessionId, sessions, chats]);
 
-  // Poll running laptop chat every 4s while active on Chat tab without an active Pocket run
   useEffect(() => {
-    if (!api || activeTab !== 'chat' || !resolvedActiveChat) return undefined;
-    const convId = resolvedActiveChat.conversationId || resolvedActiveChat.id;
-    const pocketSess = resolvedActiveChat.sessionId
-      ? sessions.find((s) => s.id === resolvedActiveChat.sessionId)
-      : null;
-    const hasPocketRun = pocketSess?.status === 'running';
-    if (!convId || resolvedActiveChat.status !== 'running' || hasPocketRun) {
-      return undefined;
+    activeChatRef.current = resolvedActiveChat;
+  }, [resolvedActiveChat]);
+
+  const isChatRunning = resolvedActiveChat?.status === 'running';
+  const activeRunSid = resolvedActiveChat?.sessionId || '';
+  const activeRunCid = resolvedActiveChat?.conversationId || resolvedActiveChat?.id || '';
+
+  // Fallback HTTP polling during active runs (for Pocket runs when WS is disconnected or silent, and for laptop runs)
+  useEffect(() => {
+    if (!api || activeTab !== 'chat' || !isChatRunning) return undefined;
+
+    if (activeRunSid) {
+      const timer = setInterval(() => {
+        if (wsState !== 'connected') {
+          wsClientRef.current?.ensureConnected();
+        }
+        if (wsState !== 'connected' || Date.now() - lastWsEventAtRef.current > 3500) {
+          syncActiveChat(api, { silent: true });
+        }
+      }, 2000);
+      return () => clearInterval(timer);
     }
 
+    if (!activeRunCid) return undefined;
+
     const timer = setInterval(() => {
-      fetchChatDetail(api, resolvedActiveChat, { silent: true });
-    }, 4000);
+      if (activeChatRef.current) {
+        fetchChatDetail(api, activeChatRef.current, { silent: true });
+      }
+    }, 3500);
     return () => clearInterval(timer);
-  }, [api, activeTab, resolvedActiveChat, sessions, fetchChatDetail]);
+  }, [api, activeTab, isChatRunning, activeRunSid, activeRunCid, wsState, syncActiveChat, fetchChatDetail]);
+
+  // Reconnect WS and resync active chat when returning to app or network comes back
+  useEffect(() => {
+    function handleRecover() {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      wsClientRef.current?.ensureConnected({ resetBackoff: true });
+      if (apiRef.current && activeTabRef.current === 'chat') {
+        syncActiveChatRef.current?.(apiRef.current, { silent: true });
+      }
+    }
+    document.addEventListener('visibilitychange', handleRecover);
+    window.addEventListener('online', handleRecover);
+    return () => {
+      document.removeEventListener('visibilitychange', handleRecover);
+      window.removeEventListener('online', handleRecover);
+    };
+  }, []);
+
+  // Silent resync when switching to the Chat tab
+  useEffect(() => {
+    if (skipNextTabSyncRef.current) {
+      skipNextTabSyncRef.current = false;
+      return;
+    }
+    if (api && activeTab === 'chat' && (activeSessionIdRef.current || activeChatRef.current)) {
+      syncActiveChat(api, { silent: true });
+    }
+  }, [api, activeTab, syncActiveChat]);
 
   async function handlePaired({ serverUrl, pairingSecret, token }) {
     setPairError('');
@@ -824,11 +1095,16 @@ export default function App() {
 
   async function handleOpenChat(chatOrConv) {
     setDrawerOpen(false);
+    if (chatOrConv && typeof chatOrConv === 'object') {
+      const nextSid = chatOrConv.sessionId || '';
+      setActiveSessionId(nextSid);
+      activeSessionIdRef.current = nextSid;
+      setActiveChat(chatOrConv);
+      activeChatRef.current = chatOrConv;
+    }
+    skipNextTabSyncRef.current = true;
     setActiveTab('chat');
     if (!chatOrConv) return;
-    if (typeof chatOrConv === 'object') {
-      setActiveChat(chatOrConv);
-    }
     if (api) {
       await fetchChatDetail(api, chatOrConv);
     }
@@ -836,15 +1112,22 @@ export default function App() {
 
   async function handleSelectSession(sessionId) {
     setDrawerOpen(false);
+    skipNextTabSyncRef.current = true;
     setActiveTab('chat');
     if (!sessionId) return;
     const sess = sessions.find((s) => s.id === sessionId);
+    const convId = sess?.sourceConversationId || sess?.agyConversationId || sess?.conversationId || null;
+    const nextChat = sess
+      ? { ...sess, sessionId: sess.id, conversationId: convId, source: 'pocket' }
+      : { id: sessionId, sessionId, source: 'pocket' };
     setActiveSessionId(sessionId);
-    setActiveChat(sess ? { ...sess, sessionId: sess.id, source: 'pocket' } : { id: sessionId, sessionId, source: 'pocket' });
+    activeSessionIdRef.current = sessionId;
+    setActiveChat(nextChat);
+    activeChatRef.current = nextChat;
     await setLastSessionId(sessionId);
     if (api) {
-      if (sess?.conversationId) {
-        await fetchChatDetail(api, sess);
+      if (convId) {
+        await fetchChatDetail(api, nextChat);
       } else {
         await loadSessionDetail(api, sessionId);
       }
@@ -858,10 +1141,14 @@ export default function App() {
       const res = await api.createSession({ workspacePath });
       const created = res?.session;
       if (created?.id) {
+        const nextChat = { ...created, sessionId: created.id, source: 'pocket' };
         setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
         setEventsBySession((prev) => ({ ...prev, [created.id]: [] }));
         setActiveSessionId(created.id);
-        setActiveChat({ ...created, sessionId: created.id, source: 'pocket' });
+        activeSessionIdRef.current = created.id;
+        setActiveChat(nextChat);
+        activeChatRef.current = nextChat;
+        skipNextTabSyncRef.current = true;
         setActiveTab('chat');
         await setLastSessionId(created.id);
         setDrawerOpen(false);
@@ -875,20 +1162,24 @@ export default function App() {
   async function handleDeleteSession(sessionId) {
     if (!api || !sessionId) return;
     await api.deleteSession(sessionId);
-    setSessions((prev) => {
-      const remaining = prev.filter((s) => s.id !== sessionId);
-      if (activeSessionId === sessionId) {
-        const nextSess = remaining[0] || null;
-        const nextId = nextSess?.id || '';
-        setActiveSessionId(nextId);
-        setActiveChat(nextSess ? { ...nextSess, sessionId: nextId, source: 'pocket' } : null);
-        setLastSessionId(nextId).catch(() => {});
-        if (nextId) {
-          loadSessionDetail(api, nextId);
-        }
+    wsClientRef.current?.unsubscribe(sessionId);
+
+    const remaining = sessions.filter((s) => s.id !== sessionId);
+    setSessions(remaining);
+
+    if (activeSessionIdRef.current === sessionId) {
+      const nextSess = remaining[0] || null;
+      const nextId = nextSess?.id || '';
+      const nextChat = nextSess ? { ...nextSess, sessionId: nextId, source: 'pocket' } : null;
+      setActiveSessionId(nextId);
+      activeSessionIdRef.current = nextId;
+      setActiveChat(nextChat);
+      activeChatRef.current = nextChat;
+      setLastSessionId(nextId).catch(() => {});
+      if (nextId) {
+        loadSessionDetail(api, nextId);
       }
-      return remaining;
-    });
+    }
     setEventsBySession((prev) => {
       const copy = { ...prev };
       delete copy[sessionId];
@@ -899,6 +1190,9 @@ export default function App() {
 
   async function handleSendPrompt(chatOrId, { prompt, model, autoApprove }) {
     if (!api || !chatOrId) return;
+    wsClientRef.current?.ensureConnected({ resetBackoff: true });
+    chatFetchSeqRef.current += 1;
+
     const chatObj =
       typeof chatOrId === 'object' ? chatOrId : resolvedActiveChat || { id: chatOrId };
     let sessionId = chatObj?.sessionId || '';
@@ -907,62 +1201,114 @@ export default function App() {
     }
 
     const convId = chatObj?.conversationId || chatObj?.id || '';
+    const initialKey = sessionId || convId;
+    if (!initialKey) return;
 
-    // Seamlessly attach laptop-only chat before sending prompt
-    if (!sessionId && convId) {
-      const attachRes = await api.attachChat(convId, {
-        workspacePath: chatObj?.workspacePath || selectedWorkspace || undefined,
-      });
-      const attachedSession = attachRes?.session;
-      if (!attachedSession?.id) {
-        throw new Error('Failed to attach laptop conversation.');
-      }
-      sessionId = attachedSession.id;
+    const optimisticId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticEvent = {
+      id: optimisticId,
+      type: 'user_message',
+      text: prompt,
+      _optimistic: true,
+    };
 
-      setSessions((prev) => [
-        attachedSession,
-        ...prev.filter((s) => s.id !== attachedSession.id),
-      ]);
-      setActiveSessionId(sessionId);
-      setLastSessionId(sessionId).catch(() => {});
-      setActiveChat((prev) => ({
-        ...(prev || chatObj),
-        ...attachedSession,
-        conversationId: convId,
-        sessionId,
-      }));
-      setEventsBySession((prev) => {
-        if (prev[sessionId] || !prev[convId]) return prev;
-        return { ...prev, [sessionId]: prev[convId] };
-      });
-      wsClientRef.current?.subscribe(sessionId);
-    }
-
-    if (!sessionId) return;
-
+    // Show user message immediately before attach/prompt network requests
     setEventsBySession((prev) => ({
       ...prev,
-      [sessionId]: [
-        ...(prev[sessionId] || []),
-        {
-          id: `local-${Date.now()}`,
-          type: 'user_message',
-          text: prompt,
-          _optimistic: true,
-        },
-      ],
+      [initialKey]: [...(prev[initialKey] || []), optimisticEvent],
     }));
-    setSessions((prev) =>
-      prev.map((s) => (s.id === sessionId ? { ...s, status: 'running' } : s)),
-    );
 
     try {
+      // Seamlessly attach laptop-only chat before sending prompt
+      if (!sessionId && convId) {
+        const attachRes = await api.attachChat(convId, {
+          workspacePath: chatObj?.workspacePath || selectedWorkspace || undefined,
+        });
+        const attachedSession = attachRes?.session;
+        if (!attachedSession?.id) {
+          throw new Error('Failed to attach laptop conversation.');
+        }
+        sessionId = attachedSession.id;
+
+        setSessions((prev) => [
+          attachedSession,
+          ...prev.filter((s) => s.id !== attachedSession.id),
+        ]);
+        setChats((prev) =>
+          prev.map((c) =>
+            (c.conversationId && c.conversationId === convId) || (c.id && c.id === convId)
+              ? { ...c, sessionId }
+              : c,
+          ),
+        );
+        setActiveSessionId(sessionId);
+        activeSessionIdRef.current = sessionId;
+        setLastSessionId(sessionId).catch(() => {});
+        setActiveChat((prev) => ({
+          ...(prev || chatObj),
+          ...attachedSession,
+          conversationId: convId,
+          sessionId,
+          status: 'running',
+        }));
+        setEventsBySession((prev) => {
+          const existingConv = prev[convId] || [];
+          const existingSess = prev[sessionId] || [];
+          if (existingSess.length === 0) {
+            return { ...prev, [sessionId]: existingConv };
+          }
+          const hasOpt = existingSess.some((ev) => ev?.id === optimisticId);
+          return hasOpt
+            ? prev
+            : { ...prev, [sessionId]: [...existingSess, optimisticEvent] };
+        });
+        wsClientRef.current?.subscribe(sessionId);
+      }
+
+      if (!sessionId) return;
+
+      const sendStartedAt = Date.now();
+      lastSendStartedAtRef.current = sendStartedAt;
+      chatFetchSeqRef.current += 1;
+
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, status: 'running' } : s)),
+      );
+      setActiveChat((prev) =>
+        prev && (prev.sessionId === sessionId || prev.id === sessionId)
+          ? { ...prev, sessionId, status: 'running' }
+          : prev,
+      );
+
       await api.sendPrompt(sessionId, { prompt, model, autoApprove });
       loadChats(api, includeSubagents);
+
+      setTimeout(() => {
+        if (lastWsEventAtRef.current < sendStartedAt && apiRef.current) {
+          syncActiveChatRef.current?.(apiRef.current, { silent: true });
+        }
+      }, 2500);
     } catch (err) {
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? { ...s, status: 'error' } : s)),
-      );
+      setEventsBySession((prev) => {
+        const targetKey = sessionId || initialKey;
+        const next = { ...prev };
+        for (const k of new Set([initialKey, targetKey])) {
+          if (Array.isArray(next[k])) {
+            next[k] = next[k].filter((ev) => ev?.id !== optimisticId);
+          }
+        }
+        return next;
+      });
+      if (sessionId) {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === sessionId ? { ...s, status: 'error' } : s)),
+        );
+        setActiveChat((prev) =>
+          prev && (prev.sessionId === sessionId || prev.id === sessionId)
+            ? { ...prev, status: 'error' }
+            : prev,
+        );
+      }
       throw err;
     }
   }
@@ -972,6 +1318,11 @@ export default function App() {
     await api.stopSession(sessionId);
     setSessions((prev) =>
       prev.map((s) => (s.id === sessionId ? { ...s, status: 'aborted' } : s)),
+    );
+    setActiveChat((prev) =>
+      prev && (prev.sessionId === sessionId || prev.id === sessionId)
+        ? { ...prev, status: 'aborted' }
+        : prev,
     );
   }
 
@@ -1067,12 +1418,14 @@ export default function App() {
     );
   }
 
-  const activeEventsKey =
-    resolvedActiveChat?.sessionId ||
-    resolvedActiveChat?.conversationId ||
-    resolvedActiveChat?.id ||
-    '';
-  const activeEvents = activeEventsKey ? eventsBySession[activeEventsKey] || [] : [];
+  const activeSid = resolvedActiveChat?.sessionId || '';
+  const activeCid = resolvedActiveChat?.conversationId || resolvedActiveChat?.id || '';
+  const activeEvents =
+    activeSid && Array.isArray(eventsBySession[activeSid])
+      ? eventsBySession[activeSid]
+      : activeCid && Array.isArray(eventsBySession[activeCid])
+        ? eventsBySession[activeCid]
+        : [];
   const activeAgentsCount = Number(
     sentryControlData?.activeAgents ?? sentry?.activeAgents ?? 0,
   );
@@ -1156,36 +1509,50 @@ export default function App() {
             refreshingChat={refreshingChat}
             wsState={wsState}
             sentry={sentry}
+            workspaces={workspaces}
             selectedWorkspace={selectedWorkspace}
+            onSelectWorkspace={setSelectedWorkspace}
             availableModels={availableModels}
             macros={macros}
             approvals={approvals}
             onRefreshMacros={() => loadMasterControl(api)}
             onDecideApproval={handleDecideApproval}
             onOpenMenu={() => setDrawerOpen(true)}
-            onRefreshChat={() =>
-              resolvedActiveChat &&
-              fetchChatDetail(api, resolvedActiveChat, { silent: true })
-            }
+            onRefreshChat={() => syncActiveChat(api, { silent: true })}
             onSendPrompt={handleSendPrompt}
             onStopSession={handleStopSession}
             onCreateSession={handleNewSession}
+            onOpenCodeFile={(filePath, workspacePath) => {
+              setRequestedFileOpen({
+                filePath,
+                workspacePath: workspacePath || selectedWorkspace || '',
+                ts: Date.now(),
+              });
+              setActiveTab('code');
+            }}
           />
         )}
 
         {activeTab === 'code' && (
           <CodeTab
             api={api}
+            token={creds.token}
             wsClient={wsClientRef.current}
+            wsState={wsState}
             workspaces={workspaces}
             selectedWorkspace={selectedWorkspace}
             onSelectWorkspace={setSelectedWorkspace}
             elevatedToken={elevatedToken}
+            isElevatedValid={isElevatedValid}
+            onClearElevated={clearElevated}
             onRequestPin={requestPin}
             onEnsureElevated={ensureElevated}
             onOpenMenu={() => setDrawerOpen(true)}
             serverUrl={creds.serverUrl}
             terminalLogs={terminalLogs}
+            lastTermExit={lastTermExit}
+            onClearTerminalLogs={() => setTerminalLogs([])}
+            requestedFileOpen={requestedFileOpen}
           />
         )}
 
@@ -1216,8 +1583,11 @@ export default function App() {
         {activeTab === 'host' && (
           <HostTab
             api={api}
+            token={creds.token}
             serverUrl={creds.serverUrl}
             elevatedToken={elevatedToken}
+            isElevatedValid={isElevatedValid}
+            onClearElevated={clearElevated}
             requestedSubTab={hostSubTabRequest}
             onRequestPin={requestPin}
             onEnsureElevated={ensureElevated}

@@ -8,6 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, delimiter, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -1958,5 +1959,360 @@ describe('Antigravity Pocket Server', () => {
     assert.equal(folderZipBytes.includes(Buffer.from('node_modules')), false);
     assert.equal(folderZipBytes.includes(Buffer.from('android/build')), false);
     assert.equal(folderZipBytes.includes(Buffer.from('android\\build')), false);
+  });
+
+  it('streams session events over WS without prior subscribe, assigns stable IDs, and compacts completed deltas', async () => {
+    const adminState = (await jsonFetch(`${adminBaseUrl}/admin/api/state`)).body;
+    const login = await jsonFetch(`${bridgeBaseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '198.51.100.145' },
+      body: JSON.stringify({ pairingSecret: adminState.pairingSecret, pin: adminState.pin }),
+    });
+    assert.equal(login.status, 200);
+    const token = login.body.token;
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    const created = await jsonFetch(`${bridgeBaseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ workspacePath: allowedRoot, title: 'Live WS Race Test' }),
+    });
+    assert.equal(created.status, 201);
+    const sessionId = created.body.session.id;
+
+    const client = await connectWs(bridgeWsUrl);
+    try {
+      client.ws.send(JSON.stringify({ type: 'auth', token }));
+      await client.waitForMessage((m) => m.type === 'auth_ok');
+
+      // Intentionally do NOT send { type: 'subscribe', sessionId } — proves broadcast eliminates subscribe race.
+      const promptRes = await jsonFetch(`${bridgeBaseUrl}/api/sessions/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ prompt: 'Live delivery check' }),
+      });
+      assert.equal(promptRes.status, 202);
+      const runId = promptRes.body.runId;
+
+      await client.waitForMessage(
+        (m) => m.type === 'session_updated' && m.session?.id === sessionId && m.session?.status === 'idle',
+      );
+
+      const wsEvents = client.messages
+        .filter((m) => m.type === 'event' && m.sessionId === sessionId)
+        .map((m) => m.event);
+      const wsKinds = wsEvents.map((e) => e.kind);
+      for (const expectedKind of ['user_message', 'text_delta', 'assistant_message', 'done']) {
+        assert.ok(wsKinds.includes(expectedKind), `Expected WS event ${expectedKind} without subscribe`);
+      }
+      assert.ok(wsEvents.every((e) => typeof e.id === 'string' && e.id.length > 0));
+
+      const detailRes = await jsonFetch(`${bridgeBaseUrl}/api/sessions/${sessionId}`, {
+        headers: authHeaders,
+      });
+      assert.equal(detailRes.status, 200);
+      const storedEvents = detailRes.body.events;
+      assert.ok(storedEvents.every((e) => typeof e.id === 'string' && e.id.length > 0));
+      assert.equal(
+        storedEvents.some((e) => e.kind === 'text_delta' && e.runId === runId),
+        false,
+        'Completed run text_delta chunks should be compacted out of stored session events',
+      );
+
+      const wsAsst = wsEvents.find((e) => e.kind === 'assistant_message' && e.runId === runId);
+      const httpAsst = storedEvents.find((e) => e.kind === 'assistant_message' && e.runId === runId);
+      assert.ok(wsAsst && httpAsst);
+      assert.equal(wsAsst.id, httpAsst.id);
+    } finally {
+      client.ws.close();
+      await jsonFetch(`${bridgeBaseUrl}/api/sessions/${sessionId}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+    }
+  });
+
+  it('closes authenticated WS clients with 1001 and no auth_error on graceful stop()', async () => {
+    const isoDir = join(tempRoot, 'ws-graceful-stop-iso');
+    mkdirSync(isoDir, { recursive: true });
+    const cfg = createConfigStore(isoDir);
+    const auth = createAuthStore(isoDir);
+    const sess = createSessionStore(isoDir);
+    const isoBridge = createBridgeApp({
+      configStore: cfg,
+      authStore: auth,
+      sessionStore: sess,
+      mockMode: true,
+    });
+    const port = await isoBridge.start(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+    let client = null;
+    try {
+      const pub = auth.getPublicAdminState();
+      const login = await jsonFetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '198.51.100.150' },
+        body: JSON.stringify({ pairingSecret: pub.pairingSecret, pin: pub.pin }),
+      });
+      assert.equal(login.status, 200);
+
+      client = await connectWs(wsUrl);
+      client.ws.send(JSON.stringify({ type: 'auth', token: login.body.token }));
+      await client.waitForMessage((m) => m.type === 'auth_ok');
+
+      await isoBridge.stop();
+      const closed = await client.closePromise;
+      assert.equal(closed.code, 1001);
+      assert.equal(
+        client.messages.some((m) => m.type === 'auth_error'),
+        false,
+        'Graceful stop must not emit auth_error frame',
+      );
+    } finally {
+      try {
+        client?.ws?.terminate();
+      } catch {
+        // Ignore.
+      }
+      await isoBridge.stop().catch(() => {});
+    }
+  });
+
+  it('sets SameSite=None; Secure on preview cookie when X-Forwarded-Proto is https and SameSite=Lax over HTTP', async () => {
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('preview ok');
+    });
+    await new Promise((resolveListen) => upstream.listen(0, '127.0.0.1', resolveListen));
+    const upstreamPort = upstream.address().port;
+
+    try {
+      const adminState = (await jsonFetch(`${adminBaseUrl}/admin/api/state`)).body;
+      const login = await jsonFetch(`${bridgeBaseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '198.51.100.151' },
+        body: JSON.stringify({ pairingSecret: adminState.pairingSecret, pin: adminState.pin }),
+      });
+      assert.equal(login.status, 200);
+      const authHeaders = { Authorization: `Bearer ${login.body.token}` };
+
+      const sessRes = await jsonFetch(`${bridgeBaseUrl}/api/preview/session`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ port: upstreamPort }),
+      });
+      assert.equal(sessRes.status, 200);
+      const previewPath = sessRes.body.path;
+
+      const httpRes = await fetch(`${bridgeBaseUrl}${previewPath}`);
+      assert.equal(httpRes.status, 200);
+      const httpCookie = httpRes.headers.get('set-cookie') || '';
+      assert.match(httpCookie, /SameSite=Lax/i);
+      assert.equal(/;\s*Secure\b/i.test(httpCookie), false);
+
+      const httpsRes = await fetch(`${bridgeBaseUrl}${previewPath}`, {
+        headers: { 'X-Forwarded-Proto': 'https' },
+      });
+      assert.equal(httpsRes.status, 200);
+      const httpsCookie = httpsRes.headers.get('set-cookie') || '';
+      assert.match(httpsCookie, /SameSite=None;\s*Secure/i);
+    } finally {
+      await new Promise((resolveClose) => upstream.close(() => resolveClose()));
+    }
+  });
+
+  it('emits term_exit 410 when term_input targets a missing termId and supports term_attach across reconnect', async () => {
+    const adminState = (await jsonFetch(`${adminBaseUrl}/admin/api/state`)).body;
+    const login = await jsonFetch(`${bridgeBaseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '198.51.100.152' },
+      body: JSON.stringify({ pairingSecret: adminState.pairingSecret, pin: adminState.pin }),
+    });
+    assert.equal(login.status, 200);
+    const token = login.body.token;
+
+    const elev = await jsonFetch(`${bridgeBaseUrl}/api/auth/elevate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ pin: adminState.pin }),
+    });
+    assert.equal(elev.status, 200);
+
+    const ws1 = await connectWs(bridgeWsUrl);
+    let ws2 = null;
+    const missingTermId = 'nonexistent-term-410';
+    const liveTermId = `live-grace-term-${Date.now()}`;
+
+    try {
+      ws1.ws.send(JSON.stringify({ type: 'auth', token }));
+      await ws1.waitForMessage((m) => m.type === 'auth_ok');
+
+      ws1.ws.send(JSON.stringify({ type: 'term_input', termId: missingTermId, data: 'echo hi\n' }));
+      const exitMsg = await ws1.waitForMessage(
+        (m) => m.type === 'term_exit' && m.termId === missingTermId,
+      );
+      assert.equal(exitMsg.code, 410);
+
+      // Start a live terminal, disconnect ws1, reconnect ws2 with same deviceId and re-attach
+      ws1.ws.send(
+        JSON.stringify({
+          type: 'term_start',
+          termId: liveTermId,
+          workspacePath: projectDir,
+          elevatedToken: elev.body.elevatedToken,
+        }),
+      );
+      await ws1.waitForMessage(
+        (m) => m.type === 'term_output' && m.termId === liveTermId,
+      );
+
+      ws1.ws.close();
+      await ws1.closePromise;
+
+      ws2 = await connectWs(bridgeWsUrl);
+      ws2.ws.send(JSON.stringify({ type: 'auth', token }));
+      await ws2.waitForMessage((m) => m.type === 'auth_ok');
+
+      ws2.ws.send(JSON.stringify({ type: 'term_attach', termId: liveTermId }));
+      ws2.ws.send(JSON.stringify({ type: 'term_input', termId: liveTermId, data: 'pwd\n' }));
+      const echoMsg = await ws2.waitForMessage(
+        (m) =>
+          m.type === 'term_output' &&
+          m.termId === liveTermId &&
+          String(m.text || '').includes('pwd'),
+      );
+      assert.ok(echoMsg);
+
+      ws2.ws.send(JSON.stringify({ type: 'term_kill', termId: liveTermId }));
+      const killedMsg = await ws2.waitForMessage(
+        (m) => m.type === 'term_exit' && m.termId === liveTermId,
+      );
+      assert.equal(killedMsg.termId, liveTermId);
+    } finally {
+      ws1.ws.close();
+      ws2?.ws?.close();
+    }
+  });
+
+  it('preserves pre-attach CLI transcript history on GET /api/sessions/:id after Pocket prompts add local events', async () => {
+    const cliBrain = join(tempRoot, 'cli-attach-preserve-brain');
+    const convCli = '44444444-aaaa-bbbb-cccc-444444444444';
+    mkdirSync(join(cliBrain, convCli, '.system_generated', 'logs'), { recursive: true });
+
+    const preAttachTranscript = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        created_at: '2026-11-20T08:00:00Z',
+        content: '<USER_REQUEST>Initial CLI turn before attach</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-20T08:00:05Z',
+        content: 'Initial CLI assistant reply before attach.',
+      }),
+    ].join('\n');
+
+    writeFileSync(
+      join(cliBrain, convCli, '.system_generated', 'logs', 'transcript.jsonl'),
+      `${preAttachTranscript}\n`,
+      'utf8',
+    );
+
+    const prevBrainDirs = process.env.BRAIN_DIRS;
+    process.env.BRAIN_DIRS = cliBrain;
+    let attachedSessionId = null;
+    let authHeaders = null;
+
+    try {
+      const adminState = (await jsonFetch(`${adminBaseUrl}/admin/api/state`)).body;
+      const login = await jsonFetch(`${bridgeBaseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '198.51.100.153' },
+        body: JSON.stringify({ pairingSecret: adminState.pairingSecret, pin: adminState.pin }),
+      });
+      assert.equal(login.status, 200);
+      const token = login.body.token;
+      authHeaders = { Authorization: `Bearer ${token}` };
+
+      const attachRes = await jsonFetch(`${bridgeBaseUrl}/api/chats/${convCli}/attach`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      });
+      assert.equal(attachRes.status, 201);
+      attachedSessionId = attachRes.body.session.id;
+      assert.equal(attachRes.body.session.sourceConversationId, convCli);
+      assert.equal(attachRes.body.session.agyConversationId, convCli);
+
+      const client = await connectWs(bridgeWsUrl);
+      try {
+        client.ws.send(JSON.stringify({ type: 'auth', token }));
+        await client.waitForMessage((m) => m.type === 'auth_ok');
+
+        const promptRes = await jsonFetch(
+          `${bridgeBaseUrl}/api/sessions/${attachedSessionId}/prompt`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ prompt: 'Follow-up Pocket prompt on CLI chat' }),
+          },
+        );
+        assert.equal(promptRes.status, 202);
+
+        await client.waitForMessage(
+          (m) =>
+            m.type === 'session_updated' &&
+            m.session?.id === attachedSessionId &&
+            m.session?.status === 'idle',
+        );
+      } finally {
+        client.ws.close();
+      }
+
+      const detailRes = await jsonFetch(`${bridgeBaseUrl}/api/sessions/${attachedSessionId}`, {
+        headers: authHeaders,
+      });
+      assert.equal(detailRes.status, 200);
+      const events = detailRes.body.events;
+      assert.ok(
+        events.some((e) => e.kind === 'user_message' && e.text === 'Initial CLI turn before attach'),
+        'Pre-attach CLI user message must be preserved',
+      );
+      assert.ok(
+        events.some(
+          (e) =>
+            e.kind === 'assistant_message' &&
+            e.text === 'Initial CLI assistant reply before attach.',
+        ),
+        'Pre-attach CLI assistant message must be preserved',
+      );
+      assert.ok(
+        events.some(
+          (e) => e.kind === 'user_message' && e.text === 'Follow-up Pocket prompt on CLI chat',
+        ),
+        'Post-attach Pocket user prompt must also be included',
+      );
+      assert.ok(
+        events.some(
+          (e) => e.kind === 'assistant_message' && String(e.text || '').includes(convCli),
+        ),
+        'Post-attach Pocket assistant response must also be included',
+      );
+    } finally {
+      if (attachedSessionId && authHeaders) {
+        await jsonFetch(`${bridgeBaseUrl}/api/sessions/${attachedSessionId}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        });
+      }
+      if (prevBrainDirs === undefined) delete process.env.BRAIN_DIRS;
+      else process.env.BRAIN_DIRS = prevBrainDirs;
+    }
   });
 });

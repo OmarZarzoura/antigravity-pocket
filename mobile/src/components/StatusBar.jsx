@@ -47,6 +47,8 @@ export default function StatusBar({
   sessionStatus,
   sentry,
   source,
+  costUsd = null,
+  ctxPercent = null,
   onRefreshChat,
   refreshingChat = false,
   onOpenMenu,
@@ -69,6 +71,18 @@ export default function StatusBar({
 
   const workspaceName = getWorkspaceLabel(workspacePath);
   const srcChip = getSourceChip(source);
+  const resolvedCost = typeof costUsd === 'number' ? costUsd : sentry?.costUsd;
+  const resolvedCtx = typeof ctxPercent === 'number' ? ctxPercent : sentry?.ctxPercent;
+  const costParts = [];
+  if (typeof resolvedCost === 'number' && resolvedCost > 0) {
+    costParts.push(
+      resolvedCost < 0.01 ? `$${resolvedCost.toFixed(3)}` : `$${resolvedCost.toFixed(2)}`,
+    );
+  }
+  if (typeof resolvedCtx === 'number') {
+    costParts.push(`${Math.round(resolvedCtx)}%`);
+  }
+  const showCostPill = costParts.length > 0;
 
   return (
     <header className="top-bar">
@@ -110,6 +124,11 @@ export default function StatusBar({
             >
               <Shield size={11} />
               {sentry.activeAgents ?? 0}
+            </span>
+          )}
+          {showCostPill && (
+            <span className="chat-cost-pill" title="Session cost and context usage">
+              {costParts.join(' · ')}
             </span>
           )}
         </div>
